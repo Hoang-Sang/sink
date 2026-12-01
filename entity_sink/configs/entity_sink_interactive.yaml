@@ -1,0 +1,20 @@
+# Paper 2: Elastic Compositional Entity Sink — Default Interactive Configuration
+base_config: configs/interactive_inference.yaml
+
+# Interactive 60s story benchmark defaults (first 5 samples)
+mode: entity_sink
+start_idx: 0
+end_idx: 5
+num_output_frames: 240
+switch_frame_indices: [40, 80, 120, 160, 200]
+
+# Strict iso-budget token capacities (<= 18,720 total active KV tokens)
+b_ent: 1560
+b_dorm: 4680
+m_min: 150
+m_max: 600
+
+# Pre-RoPE ragged 3D-RoPE slot placement & prompt cache behavior
+rope_slot_mode: per_entity
+replace_prompt_cache: true
+use_p1_sink_masking: false

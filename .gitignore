@@ -1,0 +1,23 @@
+# Weights, checkpoints & prompts (downloaded from HuggingFace / mounted from Drive)
+ckpt/
+wan_models/
+benchmark_prompts/
+*.pt
+*.pth
+*.safetensors
+*.bin
+
+# Generated outputs & evaluation artifacts
+videos/
+outputs*/
+vbench_eval_results/
+*.mp4
+*.zip
+
+# Python / Jupyter caches
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
