@@ -722,21 +722,27 @@ class TestUnifiedRepoAndNotebooks(unittest.TestCase):
             ast.parse(src, filename=f"{nb_path.name}:cell_{idx}")
 
         c0_src = "".join(code_cells[0]["source"])
-        self.assertIn("REPO_GITHUB_URL", c0_src)
-        self.assertIn("--ff-only", c0_src)
+        self.assertIn("https://github.com/Hoang-Sang/sink.git", c0_src)
+        self.assertIn("REPO_BRANCH", c0_src)
+        self.assertIn('"fetch"', c0_src)
+        self.assertIn('"reset"', c0_src)
+        self.assertIn('"--hard"', c0_src)
         self.assertNotIn("vivoCameraResearch/Anchor-Forcing", c0_src)
 
         c1_src = "".join(code_cells[1]["source"])
         self.assertIn("install_sdpa_dtype_safe_fallback", c1_src)
 
         c2_src = "".join(code_cells[2]["source"])
-        self.assertIn("RUN_MODE", c2_src)
         self.assertIn("load_anchor_forcing_pipeline", c2_src)
-        self.assertIn("run_baseline_interactive", c2_src)
+        self.assertIn("EntitySinkRunner", c2_src)
+        self.assertNotIn("run_baseline_interactive", c2_src)
 
         c3_src = "".join(code_cells[3]["source"])
         self.assertIn("START_IDX = 0", c3_src)
         self.assertIn("END_IDX = 5", c3_src)
+        self.assertIn("runner.generate_interactive", c3_src)
+        self.assertNotIn("run_baseline_interactive", c3_src)
+        self.assertNotIn("pipeline.inference(", c3_src)
 
         c5_src = "".join(code_cells[5]["source"])
         self.assertIn("evaluate_interactive_directory", c5_src)

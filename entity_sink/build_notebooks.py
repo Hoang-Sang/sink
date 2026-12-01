@@ -60,19 +60,33 @@ def _is_valid_repo_dir(path: str) -> bool:
     )
 
 
-def _sync_or_locate_repo(github_url: str, target_dir: str, extra_candidates=()) -> str:
+def _sync_or_locate_repo(github_url: str, target_dir: str, branch: str = "main", extra_candidates=()) -> str:
     if github_url:
         if os.path.exists(os.path.join(target_dir, ".git")):
-            print(f"[Setup] Updating repo via git pull ({github_url})...")
-            subprocess.check_call(["git", "-C", target_dir, "pull", "--ff-only"])
-            return target_dir
-        if not _is_valid_repo_dir(target_dir):
-            if os.path.exists(target_dir) and os.listdir(target_dir):
+            print(f"[Setup] Hard-syncing repo to latest origin/{branch} ({github_url})...")
+            subprocess.check_call(["git", "-C", target_dir, "remote", "set-url", "origin", github_url])
+            subprocess.check_call(["git", "-C", target_dir, "fetch", "origin", branch])
+            subprocess.check_call(["git", "-C", target_dir, "checkout", "-B", branch, f"origin/{branch}"])
+            subprocess.check_call(["git", "-C", target_dir, "reset", "--hard", f"origin/{branch}"])
+        else:
+            _saved_ckpt = None
+            _ckpt_dir = os.path.join(target_dir, "ckpt")
+            if os.path.isdir(_ckpt_dir) and not os.path.islink(_ckpt_dir):
+                _saved_ckpt = target_dir + "_ckpt_backup"
+                if os.path.exists(_saved_ckpt):
+                    shutil.rmtree(_saved_ckpt, ignore_errors=True)
+                shutil.move(_ckpt_dir, _saved_ckpt)
+            if os.path.exists(target_dir):
                 shutil.rmtree(target_dir, ignore_errors=True)
-            print(f"[Setup] Cloning repo from GitHub ({github_url}) -> {target_dir}...")
-            subprocess.check_call(["git", "clone", github_url, target_dir])
-            return target_dir
-        print(f"[Reuse] Existing repo found at {target_dir}")
+            print(f"[Setup] Cloning latest origin/{branch} from {github_url} -> {target_dir}...")
+            subprocess.check_call(["git", "clone", "--branch", branch, github_url, target_dir])
+            if _saved_ckpt and os.path.exists(_saved_ckpt):
+                shutil.move(_saved_ckpt, _ckpt_dir)
+
+        _head_info = subprocess.check_output(
+            ["git", "-C", target_dir, "log", "-1", "--oneline"], text=True
+        ).strip()
+        print(f"[Synced Latest] {target_dir} @ {_head_info}")
         return target_dir
 
     for cand in [target_dir, *extra_candidates]:
@@ -240,12 +254,9 @@ def _find_molab_sandbox_dir():
     )
 
     return f'''# ============================================================================
-# Cell 2: Load Anchor-Forcing Pipeline & Select Mode ("entity_sink" or "baseline")
+# Cell 2: Load Anchor-Forcing Weights & Attach Elastic Entity Sink (Skip Baseline)
 import importlib as _importlib
 from einops import rearrange
-
-# Choose "entity_sink" (Paper 2) OR "baseline" (intact Anchor-Forcing pipeline)
-RUN_MODE = "entity_sink"
 
 if not WORKSPACE_READY or not torch.cuda.is_available():
     raise RuntimeError("Please ensure Cell 1 succeeded and NVIDIA GPU is enabled!")
@@ -261,7 +272,6 @@ from entity_sink import (
     EntitySinkConfig,
     EntitySinkRunner,
     load_anchor_forcing_pipeline,
-    run_baseline_interactive,
     save_video_mp4_safe,
 )
 {sidebar_hook}
@@ -322,14 +332,17 @@ ENTITY_SINK_CFG = EntitySinkConfig(
     use_p1_sink_masking=False,
     device_offload_dormant=(_total_vram_gb < 24.0),
 )
-runner = EntitySinkRunner(pipeline, ENTITY_SINK_CFG) if RUN_MODE == "entity_sink" else None
-print(f"[Ready] Mode={{RUN_MODE}} | cpu_t5={{getattr(pipeline.text_encoder, '_keep_on_cpu', False)}} | ckpt={{config.generator_ckpt}}")
+runner = EntitySinkRunner(pipeline, ENTITY_SINK_CFG)
+print(
+    f"[Ready] EntitySinkRunner attached (baseline static sink & prompt_cache skipped) | "
+    f"cpu_t5={{getattr(pipeline.text_encoder, '_keep_on_cpu', False)}} | ckpt={{config.generator_ckpt}}"
+)
 '''
 
 
 def _shared_inference_cell() -> str:
     return '''# ============================================================================
-# Cell 3: Run First 5 Samples of interactive_benchmark.jsonl
+# Cell 3: Run First 5 Samples with Entity Sink Only (Baseline Skipped)
 import gc as _gc
 import time as _time
 from utils.dataset import MultiTextDataset as _InteractiveMultiTextDataset
@@ -340,7 +353,7 @@ END_IDX = 5
 INTERACTIVE_LATENT_FRAMES = 240
 INTERACTIVE_SWITCH_INDICES = [40, 80, 120, 160, 200]
 INTERACTIVE_DEFAULT_SEED = 6979
-INTERACTIVE_MODEL_NAME = "Anchor-Forcing-EntitySink" if RUN_MODE == "entity_sink" else "Anchor-Forcing-Baseline"
+INTERACTIVE_MODEL_NAME = "Anchor-Forcing-EntitySink"
 
 _int_candidates = [
     globals().get("BENCHMARK_JSONL_PATH", ""),
@@ -367,10 +380,7 @@ interactive_dataloader = _IntDataLoader(
 INTERACTIVE_VIDEO_DIR = os.path.join(OUTPUT_ROOT, INTERACTIVE_MODEL_NAME, "videos")
 os.makedirs(INTERACTIVE_VIDEO_DIR, exist_ok=True)
 _manifest_path = os.path.join(os.path.dirname(INTERACTIVE_VIDEO_DIR), "interactive_manifest.json")
-_telemetry_path = os.path.join(
-    os.path.dirname(INTERACTIVE_VIDEO_DIR),
-    "entity_sink_telemetry.json" if RUN_MODE == "entity_sink" else "baseline_telemetry.json",
-)
+_telemetry_path = os.path.join(os.path.dirname(INTERACTIVE_VIDEO_DIR), "entity_sink_telemetry.json")
 
 print(f"[{INTERACTIVE_MODEL_NAME}] Source: {INTERACTIVE_DATA_PATH} | Range: [{START_IDX}..{min(len(interactive_dataset), END_IDX)-1}] | Out: {INTERACTIVE_VIDEO_DIR}")
 
@@ -410,27 +420,17 @@ for _batch_data in interactive_dataloader:
     _gc.collect()
     torch.cuda.empty_cache()
     set_seed(_s_seed)
-    print(f"\\n--- [Story #{_s_idx:03d}] Seed={_s_seed} | Mode={RUN_MODE} ---")
+    print(f"\\n--- [Story #{_s_idx:03d}] Seed={_s_seed} | Entity Sink ---")
     for _seg_i, _seg_p in enumerate(_s_prompts):
         print(f"  Seg {_seg_i}: {_seg_p[:85]}...")
 
     _noise = torch.randn([1, INTERACTIVE_LATENT_FRAMES, 16, 60, 104], device=device, dtype=MODEL_DTYPE)
-    if RUN_MODE == "entity_sink":
-        _v_tensor, _telem = runner.generate_interactive(
-            noise=_noise,
-            text_prompts_list=[[_p] for _p in _s_prompts],
-            switch_frame_indices=INTERACTIVE_SWITCH_INDICES,
-            low_memory=low_memory,
-        )
-    else:
-        _v_tensor = run_baseline_interactive(
-            pipeline=pipeline,
-            noise=_noise,
-            text_prompts_list=[[_p] for _p in _s_prompts],
-            switch_frame_indices=INTERACTIVE_SWITCH_INDICES,
-            low_memory=low_memory,
-        )
-        _telem = {"mode": "baseline", "events": [], "max_active_kv_tokens": 0, "max_dormant_tokens": 0}
+    _v_tensor, _telem = runner.generate_interactive(
+        noise=_noise,
+        text_prompts_list=[[_p] for _p in _s_prompts],
+        switch_frame_indices=INTERACTIVE_SWITCH_INDICES,
+        low_memory=low_memory,
+    )
 
     _v_thwc = (rearrange(_v_tensor, "b t c h w -> b t h w c").cpu() * 255.0)[0].to(torch.uint8)
     save_video_mp4(_v_path, _v_thwc, fps=16)
@@ -604,8 +604,8 @@ except Exception:
 def build_kaggle_notebook() -> Path:
     md_lines = [
         "# Anchor-Forcing + Elastic Compositional Entity Sink (Kaggle)\n",
-        "- **Unified Single Repository:** Clones **one** GitHub repo (`REPO_GITHUB_URL`) containing both the intact `Anchor-Forcing` baseline and the isolated `entity_sink/` folder.\n",
-        "- **Switchable Mode:** Set `RUN_MODE = \"entity_sink\"` (Paper 2) or `RUN_MODE = \"baseline\"` (Anchor-Forcing baseline) in Cell 2.\n",
+        "- **Always Latest Code (`origin/main`):** Cell 0 always runs `git fetch` + `git reset --hard origin/main` on `https://github.com/Hoang-Sang/sink.git` (preserving downloaded checkpoints).\n",
+        "- **Entity Sink Only (Baseline Inference Skipped):** Runs `EntitySinkRunner` only and compares results directly against stored 5-sample `Anchor-Forcing` baseline metrics in Cell 5.\n",
         "- **Storage-Safe Kaggle Layout:** Heavy weights go into `/tmp/kaggle_workspace` (or `/kaggle/input/*`), while 5 MP4 videos, CSVs, JSON, and ZIP outputs are saved directly in `/kaggle/working/outputs_entity_sink_5samples`.",
     ]
 
@@ -629,6 +629,7 @@ RUN_MODEL_DOWNLOAD = True
 
 # Pushed GitHub repository containing intact baseline + entity_sink/
 REPO_GITHUB_URL = "https://github.com/Hoang-Sang/sink.git"
+REPO_BRANCH = "main"
 
 SCRATCH_ROOT = "/tmp/kaggle_workspace" if IN_KAGGLE else (
     r"D:\\paper\\generate_video" if os.path.exists(r"D:\\paper\\generate_video\\code") else "/tmp/kaggle_workspace"
@@ -656,6 +657,7 @@ if os.path.exists("/kaggle/input"):
 REPO_ROOT = _sync_or_locate_repo(
     REPO_GITHUB_URL,
     os.path.join(CODE_ROOT, "anchor_forcing_entity_sink"),
+    branch=REPO_BRANCH,
     extra_candidates=[
         os.getcwd(),
         os.path.dirname(os.getcwd()),
@@ -754,9 +756,9 @@ for _vp in _avail_mp4s:
 def build_colab_notebook() -> Path:
     md_lines = [
         "# Anchor-Forcing + Elastic Compositional Entity Sink (Google Colab)\n",
-        "- **Unified Single Repository:** Clones **one** GitHub repo (`REPO_GITHUB_URL`) into Google Drive (`/content/drive/MyDrive/NCKH/generate_video/code/anchor_forcing_entity_sink`).\n",
-        "- **Reuses Existing Drive Checkpoints:** Automatically reuses `code/wan_models/Wan2.1-T2V-1.3B`, `code/Anchor-Forcing/ckpt/{base,final}.pt`, and `code/benchmark_prompts/.../interactive_benchmark.jsonl` with zero redundant downloads.\n",
-        "- **Switchable Mode:** Set `RUN_MODE = \"entity_sink\"` or `\"baseline\"` in Cell 2.",
+        "- **Always Latest Code (`origin/main`):** Cell 0 always runs `git fetch` + `git reset --hard origin/main` on `https://github.com/Hoang-Sang/sink.git` (preserving Drive checkpoints).\n",
+        "- **Entity Sink Only (Baseline Inference Skipped):** Runs `EntitySinkRunner` only and compares results directly against stored 5-sample `Anchor-Forcing` baseline metrics in Cell 5.\n",
+        "- **Reuses Existing Drive Checkpoints:** Automatically reuses `code/wan_models/Wan2.1-T2V-1.3B`, `code/Anchor-Forcing/ckpt/{base,final}.pt`, and `code/benchmark_prompts/.../interactive_benchmark.jsonl` with zero redundant downloads.",
     ]
 
     cell_0 = f'''# ============================================================================
@@ -775,6 +777,7 @@ RUN_MODEL_DOWNLOAD = True
 
 # Pushed GitHub repository containing intact baseline + entity_sink/
 REPO_GITHUB_URL = "https://github.com/Hoang-Sang/sink.git"
+REPO_BRANCH = "main"
 
 PROJECT_ROOT = (
     "/content/drive/MyDrive/NCKH/generate_video"
@@ -806,6 +809,7 @@ if RUN_ENV_INSTALL:
 REPO_ROOT = _sync_or_locate_repo(
     REPO_GITHUB_URL,
     os.path.join(CODE_ROOT, "anchor_forcing_entity_sink"),
+    branch=REPO_BRANCH,
     extra_candidates=[os.getcwd(), os.path.dirname(os.getcwd())],
 )
 
@@ -912,8 +916,8 @@ if DOWNLOAD_PREVIEW_TO_LOCAL and "google.colab" in sys.modules:
 def build_molab_notebook() -> Path:
     md_lines = [
         "# Anchor-Forcing + Elastic Compositional Entity Sink (Molab)\n",
-        "- **Unified Single Repository:** Clones **one** GitHub repo (`REPO_GITHUB_URL`) containing both intact `Anchor-Forcing` baseline and `entity_sink/`.\n",
-        "- **Switchable Mode:** Set `RUN_MODE = \"entity_sink\"` or `\"baseline\"` in Cell 2.\n",
+        "- **Always Latest Code (`origin/main`):** Cell 0 always runs `git fetch` + `git reset --hard origin/main` on `https://github.com/Hoang-Sang/sink.git` (preserving downloaded checkpoints).\n",
+        "- **Entity Sink Only (Baseline Inference Skipped):** Runs `EntitySinkRunner` only and compares results directly against stored 5-sample `Anchor-Forcing` baseline metrics in Cell 5.\n",
         "- **Molab FILES Sidebar + Downloads:** Automatically copies videos, CSVs, JSON reports, and ZIP archive to the Molab FILES sidebar and exposes interactive Marimo download buttons.",
     ]
 
@@ -934,6 +938,7 @@ RUN_MODEL_DOWNLOAD = True
 
 # Pushed GitHub repository containing intact baseline + entity_sink/
 REPO_GITHUB_URL = "https://github.com/Hoang-Sang/sink.git"
+REPO_BRANCH = "main"
 
 PROJECT_ROOT = (
     "/content/drive/MyDrive/NCKH/generate_video"
@@ -959,6 +964,7 @@ if RUN_ENV_INSTALL:
 REPO_ROOT = _sync_or_locate_repo(
     REPO_GITHUB_URL,
     os.path.join(CODE_ROOT, "anchor_forcing_entity_sink"),
+    branch=REPO_BRANCH,
     extra_candidates=[os.getcwd(), os.path.dirname(os.getcwd())],
 )
 
