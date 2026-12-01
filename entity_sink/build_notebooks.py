@@ -627,8 +627,8 @@ IN_KAGGLE = os.path.exists("/kaggle/working")
 RUN_ENV_INSTALL = IN_KAGGLE
 RUN_MODEL_DOWNLOAD = True
 
-# Paste YOUR pushed GitHub repo URL here (contains intact baseline + entity_sink/)
-REPO_GITHUB_URL = ""
+# Pushed GitHub repository containing intact baseline + entity_sink/
+REPO_GITHUB_URL = "https://github.com/Hoang-Sang/sink.git"
 
 SCRATCH_ROOT = "/tmp/kaggle_workspace" if IN_KAGGLE else (
     r"D:\\paper\\generate_video" if os.path.exists(r"D:\\paper\\generate_video\\code") else "/tmp/kaggle_workspace"
@@ -773,8 +773,8 @@ IN_COLAB = "google.colab" in sys.modules
 RUN_ENV_INSTALL = IN_COLAB
 RUN_MODEL_DOWNLOAD = True
 
-# Paste YOUR pushed GitHub repo URL here (contains intact baseline + entity_sink/)
-REPO_GITHUB_URL = ""
+# Pushed GitHub repository containing intact baseline + entity_sink/
+REPO_GITHUB_URL = "https://github.com/Hoang-Sang/sink.git"
 
 PROJECT_ROOT = (
     "/content/drive/MyDrive/NCKH/generate_video"
@@ -932,8 +932,8 @@ IN_MOLAB = ("marimo" in sys.modules) and (not IN_COLAB) and (os.name != "nt")
 RUN_ENV_INSTALL = IN_COLAB or IN_MOLAB
 RUN_MODEL_DOWNLOAD = True
 
-# Paste YOUR pushed GitHub repo URL here (contains intact baseline + entity_sink/)
-REPO_GITHUB_URL = ""
+# Pushed GitHub repository containing intact baseline + entity_sink/
+REPO_GITHUB_URL = "https://github.com/Hoang-Sang/sink.git"
 
 PROJECT_ROOT = (
     "/content/drive/MyDrive/NCKH/generate_video"

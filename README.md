@@ -38,19 +38,17 @@ Repository này gom **toàn bộ codebase baseline `Anchor-Forcing`** (giữ ngu
         └── test_entity_sink.py
 ```
 
-## 1. Push lên GitHub (chỉ ~1 MB, không chứa checkpoint nặng)
+## 1. Repository GitHub
+
+Repo đã được cấu hình sẵn để đồng bộ với:
+- `https://github.com/Hoang-Sang/sink.git`
 
 ```bash
 cd anchor_forcing_entity_sink
-git init
-git add .
-git commit -m "Add intact Anchor-Forcing baseline with isolated entity_sink package"
-git branch -M main
-git remote add origin https://github.com/<USERNAME>/<REPO_NAME>.git
 git push -u origin main
 ```
 
-Sau khi push xong, mở 1 trong 3 notebook trong `entity_sink/notebooks/` (`kaggle_5samples.ipynb`, `colab_5samples.ipynb`, `molab_5samples.ipynb`), dán link GitHub vào biến `REPO_GITHUB_URL` ở **Cell 0** và bấm Run All.
+Cả 3 notebook trong `entity_sink/notebooks/` (`kaggle_5samples.ipynb`, `colab_5samples.ipynb`, `molab_5samples.ipynb`) đã được điền sẵn `REPO_GITHUB_URL = "https://github.com/Hoang-Sang/sink.git"` ở **Cell 0** — bạn chỉ cần mở notebook và bấm Run All.
 
 ## 2. Chạy CLI (hoặc chạy trực tiếp trong repo đã clone)
 
