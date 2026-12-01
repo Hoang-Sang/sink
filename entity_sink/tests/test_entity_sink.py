@@ -750,12 +750,57 @@ class TestUnifiedRepoAndNotebooks(unittest.TestCase):
 
     def test_molab_notebook_integrity(self):
         cells = self._validate_notebook_common("entity_sink/notebooks/molab_5samples.ipynb")
-        self.assertIn("_find_molab_sandbox_dir", cells[2])
+        self.assertIn("find_molab_sandbox_dir", cells[2])
         self.assertIn("notebook.py", cells[2])
         self.assertIn("_mo.download", cells[4])
         self.assertIn("Download Any Individual Video", cells[4])
         self.assertIn("interactive_5_videos_", cells[5])
         self.assertIn("Download Individual MP4 Videos", cells[5])
+
+        # Marimo single-assignment DAG & private-variable checks
+        public_defs = {}
+        for idx, src in enumerate(cells):
+            tree = ast.parse(src)
+            cell_public_defs = set()
+            cell_all_defs = set()
+            cell_loads = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for a in node.names:
+                        n = a.asname or a.name.split(".")[0]
+                        cell_all_defs.add(n)
+                        if not n.startswith("_"):
+                            cell_public_defs.add(n)
+                elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    cell_all_defs.add(node.name)
+                    if not node.name.startswith("_"):
+                        cell_public_defs.add(node.name)
+                elif isinstance(node, ast.arg):
+                    cell_all_defs.add(node.arg)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    cell_all_defs.add(node.name)
+                elif isinstance(node, ast.Name):
+                    if isinstance(node.ctx, ast.Store):
+                        cell_all_defs.add(node.id)
+                        if not node.id.startswith("_"):
+                            cell_public_defs.add(node.id)
+                    elif isinstance(node.ctx, ast.Load):
+                        cell_loads.add(node.id)
+
+            for name in sorted(cell_public_defs):
+                self.assertNotIn(
+                    name,
+                    public_defs,
+                    msg=f"Marimo collision: '{name}' defined in cell {public_defs.get(name)} and cell {idx}",
+                )
+                public_defs[name] = idx
+
+            private_leaks = sorted(n for n in (cell_loads - cell_all_defs) if n.startswith("_"))
+            self.assertEqual(
+                private_leaks,
+                [],
+                msg=f"Marimo private-var cross-cell leak in cell {idx}: {private_leaks}",
+            )
 
     def test_colab_notebook_integrity(self):
         cells = self._validate_notebook_common("entity_sink/notebooks/colab_5samples.ipynb")

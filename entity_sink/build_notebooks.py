@@ -101,7 +101,20 @@ def _sync_or_locate_repo(github_url: str, target_dir: str, branch: str = "main",
 '''
 
 
-def _shared_shims_cell(header_block: str, output_root_expr: str) -> str:
+def _shared_shims_cell(header_block: str, output_root_expr: str, is_marimo: bool = False) -> str:
+    output_init = (
+        ""
+        if is_marimo
+        else f'''if "OUTPUT_ROOT" not in globals():
+    OUTPUT_ROOT = {output_root_expr}
+os.makedirs(OUTPUT_ROOT, exist_ok=True)
+'''
+    )
+    wan_lookup = (
+        "_shared_wan = WAN_MODEL_DIR"
+        if is_marimo
+        else '_shared_wan = globals().get("WAN_MODEL_DIR", os.path.join(CODE_ROOT, "wan_models", "Wan2.1-T2V-1.3B"))'
+    )
     return header_block + f'''
 # ============================================================================
 # Cell 1: Configure Paths, Video Reader / Tensor Shims & Dtype-Safe SDPA Fallback
@@ -109,10 +122,7 @@ import torch
 import numpy as np
 from omegaconf import OmegaConf
 
-if "OUTPUT_ROOT" not in globals():
-    OUTPUT_ROOT = {output_root_expr}
-os.makedirs(OUTPUT_ROOT, exist_ok=True)
-
+{output_init}
 if not hasattr(torch.Tensor, "asnumpy"):
     torch.Tensor.asnumpy = lambda self: self.detach().cpu().numpy()
 
@@ -158,7 +168,7 @@ except Exception:
     pass
 
 # Link Wan2.1-T2V-1.3B into REPO_ROOT/wan_models/Wan2.1-T2V-1.3B cleanly
-_shared_wan = globals().get("WAN_MODEL_DIR", os.path.join(CODE_ROOT, "wan_models", "Wan2.1-T2V-1.3B"))
+{wan_lookup}
 _repo_wan_parent = os.path.join(REPO_ROOT, "wan_models")
 _repo_wan_target = os.path.join(_repo_wan_parent, "Wan2.1-T2V-1.3B")
 if os.path.isdir(_shared_wan) and not os.path.exists(_repo_wan_target):
@@ -224,7 +234,7 @@ def _shared_pipeline_load_cell(platform: str) -> str:
     sidebar_hook = ""
     if platform == "molab":
         sidebar_hook = '''
-def _find_molab_sandbox_dir():
+def find_molab_sandbox_dir():
     _sdir = os.environ.get("PWD")
     if _sdir and os.path.exists(os.path.join(_sdir, "notebook.py")):
         return _sdir
@@ -237,7 +247,7 @@ def _find_molab_sandbox_dir():
 '''
     copy_sidebar_call = '''
     try:
-        _sandbox_dir = _find_molab_sandbox_dir()
+        _sandbox_dir = find_molab_sandbox_dir()
         if _sandbox_dir and os.path.exists(_sandbox_dir):
             _sidebar_path = os.path.join(_sandbox_dir, os.path.basename(path))
             if os.path.abspath(path) != os.path.abspath(_sidebar_path):
@@ -288,14 +298,14 @@ def _find_ckpt(candidates):
     return None
 
 _base_found = _find_ckpt([
-    globals().get("_found_af_base", None),
+    FOUND_AF_BASE,
     os.path.join(REPO_ROOT, "ckpt", "base.pt"),
     os.path.join(REPO_ROOT, "ckpt", "longlive_base.pt"),
     os.path.join(CODE_ROOT, "Anchor-Forcing", "ckpt", "base.pt"),
     os.path.join(CODE_ROOT, "Anchor-Forcing", "ckpt", "longlive_base.pt"),
 ])
 _lora_found = _find_ckpt([
-    globals().get("_found_af_lora", None),
+    FOUND_AF_LORA,
     os.path.join(REPO_ROOT, "ckpt", "final.pt"),
     os.path.join(REPO_ROOT, "ckpt", "lora.pt"),
     os.path.join(CODE_ROOT, "Anchor-Forcing", "ckpt", "final.pt"),
@@ -308,9 +318,9 @@ if _lora_found:
 
 device = torch.device("cuda")
 MODEL_DTYPE = {dtype_expr}
-_total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-low_memory = (_total_vram_gb < 40.0) or (get_cuda_free_memory_gb(device) < 40.0)
-print(f"[GPU] {{torch.cuda.get_device_name(0)}} | VRAM={{_total_vram_gb:.1f}} GB | capability={{torch.cuda.get_device_capability(0)}} | dtype={{MODEL_DTYPE}} | low_memory={{low_memory}}")
+TOTAL_VRAM_GB = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+low_memory = (TOTAL_VRAM_GB < 40.0) or (get_cuda_free_memory_gb(device) < 40.0)
+print(f"[GPU] {{torch.cuda.get_device_name(0)}} | VRAM={{TOTAL_VRAM_GB:.1f}} GB | capability={{torch.cuda.get_device_capability(0)}} | dtype={{MODEL_DTYPE}} | low_memory={{low_memory}}")
 set_seed(config.seed)
 torch.set_grad_enabled(False)
 
@@ -328,9 +338,9 @@ ENTITY_SINK_CFG = EntitySinkConfig(
     m_max=600,
     rope_slot_mode="per_entity",
     replace_prompt_cache=True,
-    disable_recache_after_switch=(_total_vram_gb < 20.0),
+    disable_recache_after_switch=(TOTAL_VRAM_GB < 20.0),
     use_p1_sink_masking=False,
-    device_offload_dormant=(_total_vram_gb < 24.0),
+    device_offload_dormant=(TOTAL_VRAM_GB < 24.0),
 )
 runner = EntitySinkRunner(pipeline, ENTITY_SINK_CFG)
 print(
@@ -356,7 +366,7 @@ INTERACTIVE_DEFAULT_SEED = 6979
 INTERACTIVE_MODEL_NAME = "Anchor-Forcing-EntitySink"
 
 _int_candidates = [
-    globals().get("BENCHMARK_JSONL_PATH", ""),
+    BENCHMARK_JSONL_PATH,
     os.path.join(CODE_ROOT, "benchmark_prompts", "prompts", "bench", "interactive_benchmark.jsonl"),
     os.path.join(REPO_ROOT, "ckpt", "prompts", "bench", "interactive_benchmark.jsonl"),
     os.path.join(REPO_ROOT, "inference", "interactive_case.jsonl"),
@@ -379,8 +389,8 @@ interactive_dataloader = _IntDataLoader(
 
 INTERACTIVE_VIDEO_DIR = os.path.join(OUTPUT_ROOT, INTERACTIVE_MODEL_NAME, "videos")
 os.makedirs(INTERACTIVE_VIDEO_DIR, exist_ok=True)
-_manifest_path = os.path.join(os.path.dirname(INTERACTIVE_VIDEO_DIR), "interactive_manifest.json")
-_telemetry_path = os.path.join(os.path.dirname(INTERACTIVE_VIDEO_DIR), "entity_sink_telemetry.json")
+MANIFEST_PATH = os.path.join(os.path.dirname(INTERACTIVE_VIDEO_DIR), "interactive_manifest.json")
+TELEMETRY_PATH = os.path.join(os.path.dirname(INTERACTIVE_VIDEO_DIR), "entity_sink_telemetry.json")
 
 print(f"[{INTERACTIVE_MODEL_NAME}] Source: {INTERACTIVE_DATA_PATH} | Range: [{START_IDX}..{min(len(interactive_dataset), END_IDX)-1}] | Out: {INTERACTIVE_VIDEO_DIR}")
 
@@ -444,10 +454,10 @@ for _batch_data in interactive_dataloader:
     _telemetry_records.append(_telem)
     print(f"[Saved #{_s_idx:03d}] {_v_fname} ({_dt_v:.1f}s) | active_kv={_telem['max_active_kv_tokens']}")
 
-with open(_manifest_path, "w", encoding="utf-8") as _mf:
+with open(MANIFEST_PATH, "w", encoding="utf-8") as _mf:
     json.dump(_manifest_records, _mf, indent=2, ensure_ascii=False)
 if _telemetry_records:
-    with open(_telemetry_path, "w", encoding="utf-8") as _tf:
+    with open(TELEMETRY_PATH, "w", encoding="utf-8") as _tf:
         json.dump(_telemetry_records, _tf, indent=2, ensure_ascii=False)
 
 print(f"\\n[Done] Completed {len(_manifest_records)} videos in {(_time.time() - _t0_all)/60:.1f} min -> {INTERACTIVE_VIDEO_DIR}")
@@ -458,9 +468,9 @@ def _shared_benchmark_cell(platform: str) -> str:
     if platform == "molab":
         tail_ui = '''
 try:
-    _sdir2 = _find_molab_sandbox_dir()
+    _sdir2 = find_molab_sandbox_dir()
     if _sdir2 and os.path.exists(_sdir2):
-        for _f_to_copy in [_csv_per_video_out, _csv_summary_out, _csv_compare_out, _json_out, _zip_all_out, _manifest_path, _telemetry_path]:
+        for _f_to_copy in [_csv_per_video_out, _csv_summary_out, _csv_compare_out, _json_out, _zip_all_out, MANIFEST_PATH, TELEMETRY_PATH]:
             if _f_to_copy and os.path.exists(_f_to_copy):
                 shutil.copy2(_f_to_copy, os.path.join(_sdir2, os.path.basename(_f_to_copy)))
         _sidebar_vids = os.path.join(_sdir2, f"interactive_5_videos_{INTERACTIVE_MODEL_NAME}")
@@ -555,7 +565,7 @@ _ipy_display(_IPyMD(
 ))
 
 _kw_root = "/kaggle/working"
-for _dl_f in [_csv_per_video_out, _csv_compare_out, _json_out, _telemetry_path, _zip_all_out] + _mp4_files:
+for _dl_f in [_csv_per_video_out, _csv_compare_out, _json_out, TELEMETRY_PATH, _zip_all_out] + _mp4_files:
     if _dl_f and os.path.exists(_dl_f):
         _rel = os.path.relpath(_dl_f, _kw_root) if os.path.abspath(_dl_f).startswith(_kw_root) else _dl_f
         _ipy_display(_FileLink(_rel))
@@ -575,8 +585,8 @@ except Exception:
 _eval_res = evaluate_interactive_directory(
     video_dir=INTERACTIVE_VIDEO_DIR,
     model_name=INTERACTIVE_MODEL_NAME,
-    manifest_path=_manifest_path,
-    telemetry_path=_telemetry_path if os.path.exists(_telemetry_path) else None,
+    manifest_path=MANIFEST_PATH,
+    telemetry_path=TELEMETRY_PATH if os.path.exists(TELEMETRY_PATH) else None,
     data_path=INTERACTIVE_DATA_PATH,
     latent_frames=INTERACTIVE_LATENT_FRAMES,
     switch_frame_indices=INTERACTIVE_SWITCH_INDICES,
@@ -594,7 +604,7 @@ _zip_all_out = _eval_res["zip_all_out"]
 
 try:
     pipeline.generator.to(device)
-    if _total_vram_gb >= 20.0:
+    if TOTAL_VRAM_GB >= 20.0:
         pipeline.vae.to(device)
 except Exception:
     pass
@@ -675,8 +685,8 @@ def _search_kaggle_input(filename):
 
 _vae_in = _search_kaggle_input("Wan2.1_VAE.pth")
 WAN_MODEL_DIR = os.path.dirname(_vae_in) if _vae_in else os.path.join(CODE_ROOT, "wan_models", "Wan2.1-T2V-1.3B")
-_found_af_base = _search_kaggle_input("base.pt") or _search_kaggle_input("longlive_base.pt")
-_found_af_lora = _search_kaggle_input("final.pt") or _search_kaggle_input("lora.pt")
+FOUND_AF_BASE = _search_kaggle_input("base.pt") or _search_kaggle_input("longlive_base.pt")
+FOUND_AF_LORA = _search_kaggle_input("final.pt") or _search_kaggle_input("lora.pt")
 BENCHMARK_JSONL_PATH = _search_kaggle_input("interactive_benchmark.jsonl")
 
 if RUN_MODEL_DOWNLOAD:
@@ -688,15 +698,15 @@ if RUN_MODEL_DOWNLOAD:
         print(f"[Reuse 1/3] Wan2.1-T2V-1.3B found: {{WAN_MODEL_DIR}}")
 
     _af_ckpt_dir = os.path.join(REPO_ROOT, "ckpt")
-    if not (_found_af_base and _found_af_lora):
+    if not (FOUND_AF_BASE and FOUND_AF_LORA):
         os.makedirs(_af_ckpt_dir, exist_ok=True)
         if not os.path.exists(os.path.join(_af_ckpt_dir, "final.pt")):
             print(f"[Download 2/3] young98/AnchorForcing -> {{_af_ckpt_dir}}")
             _snapshot_download(repo_id="young98/AnchorForcing", local_dir=_af_ckpt_dir)
-        _found_af_base = _found_af_base or (os.path.join(_af_ckpt_dir, "base.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "base.pt")) else None)
-        _found_af_lora = _found_af_lora or (os.path.join(_af_ckpt_dir, "final.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "final.pt")) else None)
+        FOUND_AF_BASE = FOUND_AF_BASE or (os.path.join(_af_ckpt_dir, "base.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "base.pt")) else None)
+        FOUND_AF_LORA = FOUND_AF_LORA or (os.path.join(_af_ckpt_dir, "final.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "final.pt")) else None)
     else:
-        print(f"[Reuse 2/3] AnchorForcing checkpoints found: base={{_found_af_base}}, lora={{_found_af_lora}}")
+        print(f"[Reuse 2/3] AnchorForcing checkpoints found: base={{FOUND_AF_BASE}}, lora={{FOUND_AF_LORA}}")
 
     if BENCHMARK_JSONL_PATH is None:
         _bdir = os.path.join(CODE_ROOT, "benchmark_prompts")
@@ -735,8 +745,8 @@ if not _avail_mp4s:
 PREVIEW_INDEX = 0
 _preview_path = _avail_mp4s[PREVIEW_INDEX % len(_avail_mp4s)]
 
-if os.path.exists(_telemetry_path):
-    with open(_telemetry_path, "r", encoding="utf-8") as _tf:
+if os.path.exists(TELEMETRY_PATH):
+    with open(TELEMETRY_PATH, "r", encoding="utf-8") as _tf:
         for _r in json.load(_tf):
             print(f"#{_r['index']:03d} | {_r['filename'][:45]} | peak_active_kv={_r['max_active_kv_tokens']} | events={len(_r['events'])}")
 
@@ -831,8 +841,15 @@ _lora_candidates = [
     os.path.join(CODE_ROOT, "Anchor-Forcing", "ckpt", "lora.pt"),
     os.path.join(REPO_ROOT, "ckpt", "final.pt"),
 ]
-_found_af_base = next((_p for _p in _base_candidates if os.path.exists(_p)), None)
-_found_af_lora = next((_p for _p in _lora_candidates if os.path.exists(_p)), None)
+FOUND_AF_BASE = next((_p for _p in _base_candidates if os.path.exists(_p)), None)
+FOUND_AF_LORA = next((_p for _p in _lora_candidates if os.path.exists(_p)), None)
+
+_bench_candidates = [
+    os.path.join(CODE_ROOT, "benchmark_prompts", "prompts", "bench", "interactive_benchmark.jsonl"),
+    os.path.join(CODE_ROOT, "Anchor-Forcing", "ckpt", "prompts", "bench", "interactive_benchmark.jsonl"),
+    os.path.join(REPO_ROOT, "ckpt", "prompts", "bench", "interactive_benchmark.jsonl"),
+]
+BENCHMARK_JSONL_PATH = next((_p for _p in _bench_candidates if os.path.exists(_p)), None)
 
 if RUN_MODEL_DOWNLOAD:
     from huggingface_hub import snapshot_download as _snapshot_download, hf_hub_download as _hf_hub_download
@@ -842,22 +859,16 @@ if RUN_MODEL_DOWNLOAD:
     else:
         print(f"[Reuse 1/3] Wan2.1-T2V-1.3B found on Drive: {{WAN_MODEL_DIR}}")
 
-    if not (_found_af_base and _found_af_lora):
+    if not (FOUND_AF_BASE and FOUND_AF_LORA):
         _af_ckpt_dir = os.path.join(REPO_ROOT, "ckpt")
         os.makedirs(_af_ckpt_dir, exist_ok=True)
         print(f"[Download 2/3] young98/AnchorForcing -> {{_af_ckpt_dir}}")
         _snapshot_download(repo_id="young98/AnchorForcing", local_dir=_af_ckpt_dir)
-        _found_af_base = next((_p for _p in _base_candidates if os.path.exists(_p)), None)
-        _found_af_lora = next((_p for _p in _lora_candidates if os.path.exists(_p)), None)
+        FOUND_AF_BASE = next((_p for _p in _base_candidates if os.path.exists(_p)), None)
+        FOUND_AF_LORA = next((_p for _p in _lora_candidates if os.path.exists(_p)), None)
     else:
-        print(f"[Reuse 2/3] Checkpoints found on Drive: base={{_found_af_base}}, lora={{_found_af_lora}}")
+        print(f"[Reuse 2/3] Checkpoints found on Drive: base={{FOUND_AF_BASE}}, lora={{FOUND_AF_LORA}}")
 
-    _bench_candidates = [
-        os.path.join(CODE_ROOT, "benchmark_prompts", "prompts", "bench", "interactive_benchmark.jsonl"),
-        os.path.join(CODE_ROOT, "Anchor-Forcing", "ckpt", "prompts", "bench", "interactive_benchmark.jsonl"),
-        os.path.join(REPO_ROOT, "ckpt", "prompts", "bench", "interactive_benchmark.jsonl"),
-    ]
-    BENCHMARK_JSONL_PATH = next((_p for _p in _bench_candidates if os.path.exists(_p)), None)
     if BENCHMARK_JSONL_PATH is None:
         _bdir = os.path.join(CODE_ROOT, "benchmark_prompts")
         os.makedirs(_bdir, exist_ok=True)
@@ -896,8 +907,8 @@ if not _avail_mp4s:
 PREVIEW_INDEX = 0
 _preview_path = _avail_mp4s[PREVIEW_INDEX % len(_avail_mp4s)]
 
-if os.path.exists(_telemetry_path):
-    with open(_telemetry_path, "r", encoding="utf-8") as _tf:
+if os.path.exists(TELEMETRY_PATH):
+    with open(TELEMETRY_PATH, "r", encoding="utf-8") as _tf:
         for _r in json.load(_tf):
             print(f"#{_r['index']:03d} | {_r['filename'][:45]} | peak_active_kv={_r['max_active_kv_tokens']} | events={len(_r['events'])}")
 
@@ -969,8 +980,8 @@ REPO_ROOT = _sync_or_locate_repo(
 )
 
 WAN_MODEL_DIR = os.path.join(CODE_ROOT, "wan_models", "Wan2.1-T2V-1.3B")
-_found_af_base = None
-_found_af_lora = None
+_af_ckpt_dir = os.path.join(REPO_ROOT, "ckpt")
+_bdir = os.path.join(CODE_ROOT, "benchmark_prompts")
 
 if RUN_MODEL_DOWNLOAD:
     from huggingface_hub import snapshot_download as _snapshot_download, hf_hub_download as _hf_hub_download
@@ -980,33 +991,25 @@ if RUN_MODEL_DOWNLOAD:
     else:
         print(f"[Skip 1/3] Wan2.1-T2V-1.3B already exists at {{WAN_MODEL_DIR}}")
 
-    _af_ckpt_dir = os.path.join(REPO_ROOT, "ckpt")
     os.makedirs(_af_ckpt_dir, exist_ok=True)
     if not os.path.exists(os.path.join(_af_ckpt_dir, "final.pt")):
         print(f"[Download 2/3] young98/AnchorForcing -> {{_af_ckpt_dir}}")
         _snapshot_download(repo_id="young98/AnchorForcing", local_dir=_af_ckpt_dir)
-    _found_af_base = os.path.join(_af_ckpt_dir, "base.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "base.pt")) else None
-    _found_af_lora = os.path.join(_af_ckpt_dir, "final.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "final.pt")) else None
 
-    _bdir = os.path.join(CODE_ROOT, "benchmark_prompts")
     os.makedirs(_bdir, exist_ok=True)
-    BENCHMARK_JSONL_PATH = os.path.join(_bdir, "prompts", "bench", "interactive_benchmark.jsonl")
-    if not os.path.exists(BENCHMARK_JSONL_PATH):
-        BENCHMARK_JSONL_PATH = _hf_hub_download(
+    if not os.path.exists(os.path.join(_bdir, "prompts", "bench", "interactive_benchmark.jsonl")):
+        _hf_hub_download(
             repo_id="young98/AnchorForcing", filename="prompts/bench/interactive_benchmark.jsonl", local_dir=_bdir
         )
+
+FOUND_AF_BASE = os.path.join(_af_ckpt_dir, "base.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "base.pt")) else None
+FOUND_AF_LORA = os.path.join(_af_ckpt_dir, "final.pt") if os.path.exists(os.path.join(_af_ckpt_dir, "final.pt")) else None
+BENCHMARK_JSONL_PATH = os.path.join(_bdir, "prompts", "bench", "interactive_benchmark.jsonl")
 
 print(f"[Ready] Molab workspace ready! Repo={{REPO_ROOT}}")
 '''
 
-    molab_header = '''import os, sys, shutil, subprocess, json, re, types
-if "CODE_ROOT" not in globals():
-    _PROJ = r"D:\\paper\\generate_video" if os.path.exists(r"D:\\paper\\generate_video\\code") else "/tmp/molab_workspace/generate_video"
-    CODE_ROOT = os.path.join(_PROJ, "code")
-if "REPO_ROOT" not in globals():
-    REPO_ROOT = os.path.join(CODE_ROOT, "anchor_forcing_entity_sink")
-'''
-    cell_1 = _shared_shims_cell(molab_header, 'os.path.join(CODE_ROOT, "outputs_entity_sink_5samples")')
+    cell_1 = _shared_shims_cell("", 'os.path.join(CODE_ROOT, "outputs_entity_sink_5samples")', is_marimo=True)
     cell_2 = _shared_pipeline_load_cell("molab")
     cell_3 = _shared_inference_cell()
 
@@ -1020,8 +1023,8 @@ PREVIEW_INDEX = 0
 _preview_path = _avail_mp4s[PREVIEW_INDEX % len(_avail_mp4s)]
 
 _telem_summary = ""
-if os.path.exists(_telemetry_path):
-    with open(_telemetry_path, "r", encoding="utf-8") as _tf:
+if os.path.exists(TELEMETRY_PATH):
+    with open(TELEMETRY_PATH, "r", encoding="utf-8") as _tf:
         _tdata = json.load(_tf)
     _telem_summary = "\\n".join([
         f"- **#{_r['index']:03d}** `{_r['filename'][:45]}`: peak active KV = `{_r['max_active_kv_tokens']}`, events = `{len(_r['events'])}`"
