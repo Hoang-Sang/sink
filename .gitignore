@@ -9,6 +9,7 @@ benchmark_prompts/
 
 # Generated outputs & evaluation artifacts
 videos/
+output/
 outputs*/
 vbench_eval_results/
 *.mp4

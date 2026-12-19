@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from .config import EntitySinkConfig
+from .rope_ragged import compute_spatial_box, remap_spatial_indices
 from .text_entities import (
     NounSpan,
     align_spans_to_umt5_tokens,
@@ -15,6 +17,7 @@ from .text_entities import (
     compute_entity_lexical_persistence,
     compute_token_birth_weights,
     detect_coreference_and_presence,
+    resolve_entity_specific_coreference,
     extract_noun_chunks,
     allocate_bounded_quotas,
 )
@@ -27,14 +30,30 @@ class NewbornCandidate:
     token_indices: List[int]
     birth_weights: torch.Tensor
     token_embeds: torch.Tensor
+    number: str = "Sing"
+    gender_hint: str = "unk"
     best_score: float = -1e9
     best_f_star_in_block: int = 0
+    best_global_frame: int = -1
     best_spatial_idx: Optional[torch.Tensor] = None
     best_k: Dict[int, torch.Tensor] = field(default_factory=dict)
     best_v: Dict[int, torch.Tensor] = field(default_factory=dict)
     pending_capture: bool = False
     pending_f_star: int = 0
+    pending_global_frame: int = -1
     pending_spatial_idx: Optional[torch.Tensor] = None
+    promoted_entity_id: Optional[int] = None
+
+
+@dataclass
+class EntityView:
+    """One captured appearance view of an entity on the pre-RoPE patch grid."""
+
+    spatial_idx: torch.Tensor              # [M_view] int16
+    src_box: Tuple[int, int, int, int]     # (y1, x1, y2, x2) inclusive patch coordinates
+    k_blocks: Dict[int, torch.Tensor]      # block_idx -> [1, M_view, H, D] pre-RoPE
+    v_blocks: Dict[int, torch.Tensor]      # block_idx -> [1, M_view, H, D]
+    key_proto: Optional[torch.Tensor] = None  # [D_flat] unit-normalized prototype for view diversity
 
 
 @dataclass
@@ -50,9 +69,30 @@ class EntityRecord:
     last_active_segment: int
     status: str = "active"            # "active" | "dormant" | "evicted"
     quota: int = 0
+    number: str = "Sing"
+    gender_hint: str = "unk"
+    src_box: Optional[Tuple[int, int, int, int]] = None
+    views: List[EntityView] = field(default_factory=list)
+    target_box: Optional[Tuple[int, int, int, int]] = None
+    mirror_x: bool = False
+
+    def __post_init__(self) -> None:
+        if self.src_box is None and self.spatial_idx is not None and self.spatial_idx.numel() > 0:
+            self.src_box = compute_spatial_box(self.spatial_idx)
+        if not self.views and self.spatial_idx is not None and self.spatial_idx.numel() > 0:
+            self.views.append(
+                EntityView(
+                    spatial_idx=self.spatial_idx,
+                    src_box=self.src_box or (0, 0, 29, 51),
+                    k_blocks=self.k_blocks,
+                    v_blocks=self.v_blocks,
+                )
+            )
 
     @property
     def stored_tokens(self) -> int:
+        if self.views:
+            return sum(int(v.spatial_idx.numel()) for v in self.views)
         return int(self.spatial_idx.numel())
 
 
@@ -74,6 +114,9 @@ class EntityBank:
         self.probe_active: bool = False
         self.capture_clean_pass: bool = False
         self.current_chunk_is_p1_sink: bool = False
+        self.current_step_idx: int = 0
+        self.current_switch_mode: str = "continuous"
+        self.current_shot_plan: Optional[Dict[str, Any]] = None
         self._probe_maps: Dict[int, torch.Tensor] = {}
 
         self.candidates: List[NewbornCandidate] = []
@@ -81,6 +124,7 @@ class EntityBank:
         self._next_entity_id: int = 1
 
         self.active_ids: List[int] = []
+        self.prev_active_ids: List[int] = []
         self.dormant_ids: List[int] = []
 
         # Optional P1 sink entity registration (non-destructive read-time index gathering)
@@ -94,6 +138,118 @@ class EntityBank:
             "events": [],
         }
 
+    def _normalize_box(self, box: Sequence[float]) -> Tuple[int, int, int, int]:
+        """Accept either normalized `[0.0..1.0]` float `(y1, x1, y2, x2)` or integer patch grid coordinates."""
+        is_float_norm = any(isinstance(v, float) for v in box)
+        y1, x1, y2, x2 = [float(v) for v in box]
+        if is_float_norm and max(y1, x1, y2, x2) <= 1.0 and min(y1, x1, y2, x2) >= 0.0:
+            iy1 = int(round(y1 * (self.cfg.grid_h - 1)))
+            ix1 = int(round(x1 * (self.cfg.grid_w - 1)))
+            iy2 = int(round(y2 * (self.cfg.grid_h - 1)))
+            ix2 = int(round(x2 * (self.cfg.grid_w - 1)))
+        else:
+            iy1, ix1, iy2, ix2 = int(round(y1)), int(round(x1)), int(round(y2)), int(round(x2))
+        iy1 = max(0, min(self.cfg.grid_h - 1, iy1))
+        iy2 = max(iy1, min(self.cfg.grid_h - 1, iy2))
+        ix1 = max(0, min(self.cfg.grid_w - 1, ix1))
+        ix2 = max(ix1, min(self.cfg.grid_w - 1, ix2))
+        return (iy1, ix1, iy2, ix2)
+
+    def _match_entity_spec(self, rec: EntityRecord, spec_map: Dict[Any, Any]) -> Optional[Dict[str, Any]]:
+        """Match an `EntityRecord` against a shot-plan `entities` dict by ID, exact name, or substring."""
+        if rec.entity_id in spec_map:
+            return spec_map[rec.entity_id]
+        name_l = rec.name.lower()
+        head_l = rec.head.lower()
+        for key, val in spec_map.items():
+            if not isinstance(key, str):
+                continue
+            kl = key.strip().lower()
+            if kl == name_l or kl == head_l or kl in name_l or name_l in kl:
+                return val
+        return None
+
+    def apply_shot_plan_layout(self, shot_plan: Optional[Dict[str, Any]]) -> None:
+        """Apply optional per-segment target boxes, horizontal mirroring, and explicit active/dormant overrides."""
+        self.current_shot_plan = shot_plan
+        for rec in self.entities.values():
+            rec.target_box = None
+            rec.mirror_x = False
+
+        if not shot_plan:
+            return
+
+        # Optional explicit active override (e.g., oracle / controlled ablation)
+        if "active" in shot_plan and shot_plan["active"] is not None:
+            want_keys = [str(k).strip().lower() for k in shot_plan["active"]]
+            forced_active: List[int] = []
+            for eid, rec in self.entities.items():
+                if rec.status == "evicted":
+                    continue
+                nl, hl = rec.name.lower(), rec.head.lower()
+                matched = any(k == str(eid) or k == nl or k == hl or k in nl for k in want_keys)
+                if matched:
+                    forced_active.append(eid)
+                    rec.status = "active"
+                    rec.quota = max(rec.quota, min(self.cfg.m_default, rec.stored_tokens))
+                else:
+                    rec.status = "dormant"
+                    rec.quota = 0
+                    if eid not in self.dormant_ids:
+                        self.dormant_ids.append(eid)
+            self.active_ids = forced_active
+
+        ent_specs = shot_plan.get("entities")
+        if isinstance(ent_specs, dict):
+            for eid in self.active_ids:
+                rec = self.entities[eid]
+                spec = self._match_entity_spec(rec, ent_specs)
+                if isinstance(spec, dict):
+                    if "box" in spec and spec["box"] is not None:
+                        rec.target_box = self._normalize_box(spec["box"])
+                    rec.mirror_x = bool(spec.get("mirror", False))
+
+    def classify_switch_mode(
+        self,
+        prev_prompt_embeds: Optional[torch.Tensor],
+        cur_prompt_embeds: Optional[torch.Tensor],
+        prev_active_ids: Sequence[int],
+        cur_active_ids: Sequence[int],
+        shot_plan: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, Optional[float]]:
+        """Classify a prompt switch into `'continuous'` or `'camera_cut'` using pure embeddings & cast state (zero hardcoded words)."""
+        prompt_cos_sim: Optional[float] = None
+        if prev_prompt_embeds is not None and cur_prompt_embeds is not None:
+            if prev_prompt_embeds.numel() > 0 and cur_prompt_embeds.numel() > 0:
+                p_vec = prev_prompt_embeds.float().mean(dim=0)
+                c_vec = cur_prompt_embeds.float().mean(dim=0)
+                prompt_cos_sim = float(F.cosine_similarity(p_vec.unsqueeze(0), c_vec.unsqueeze(0)).item())
+
+        if shot_plan and shot_plan.get("mode") in ("continuous", "camera_cut"):
+            return str(shot_plan["mode"]), prompt_cos_sim
+        if not self.cfg.enable_adaptive_switch:
+            return "continuous", prompt_cos_sim
+        if self.cfg.force_camera_cut_on_switch:
+            return "camera_cut", prompt_cos_sim
+        if prompt_cos_sim is not None and prompt_cos_sim < self.cfg.camera_cut_sim_thresh:
+            return "camera_cut", prompt_cos_sim
+        if self.cfg.camera_cut_on_disjoint_cast:
+            prev_set = set(prev_active_ids)
+            cur_set = set(cur_active_ids)
+            if prev_set and prev_set.isdisjoint(cur_set):
+                return "camera_cut", prompt_cos_sim
+        return "continuous", prompt_cos_sim
+
+    def should_inject_entities(self) -> bool:
+        """Return True iff entity K/V should participate in attention on the current step."""
+        if self.cfg.empty_bank_control:
+            return False
+        if not self.active_ids:
+            return False
+        if self.capture_clean_pass:
+            return bool(self.cfg.entity_inject_clean_pass)
+        return self.current_step_idx >= self.cfg.entity_inject_from_step
+
     def begin_segment(
         self,
         segment_idx: int,
@@ -101,15 +257,28 @@ class EntityBank:
         prompt_embeds: torch.Tensor,
         valid_len: int,
         tokenizer_wrapper,
-    ) -> None:
-        """Register prompt history and initialize newborn entity candidates (or P1 sink indices)."""
+        shot_plan: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Register prompt history, route stored entities, apply optional shot plan, and return switch mode."""
         cleaned = clean_prompt(raw_prompt)
         embeds_cpu = prompt_embeds[0, :valid_len].detach().cpu()
+        self.prev_active_ids = list(self.active_ids)
 
         # First evaluate routing of previously stored entities before finalizing history
         if segment_idx > 0:
+            prev_embeds_cpu = self.prompt_history_embeds[-1][0] if self.prompt_history_embeds else None
             self._promote_candidates_from_prev_segment()
             self._route_entities_for_prompt(segment_idx, cleaned, embeds_cpu)
+            self.apply_shot_plan_layout(shot_plan)
+            self.current_switch_mode, prompt_cos_sim = self.classify_switch_mode(
+                prev_embeds_cpu, embeds_cpu, self.prev_active_ids, self.active_ids, shot_plan=shot_plan
+            )
+            if self.telemetry["segments"]:
+                self.telemetry["segments"][-1]["switch_mode"] = self.current_switch_mode
+                self.telemetry["segments"][-1]["prompt_cos_sim"] = prompt_cos_sim
+        else:
+            self.current_switch_mode = "continuous"
+            self.apply_shot_plan_layout(shot_plan)
 
         self.current_segment_idx = segment_idx
         self.current_valid_len = valid_len
@@ -120,8 +289,9 @@ class EntityBank:
         span_tokens = align_spans_to_umt5_tokens(cleaned, spans, tokenizer_wrapper)
 
         if segment_idx == 0:
-            # P1 enters K_sink; optionally track spans for read-time sink index gathering
-            if self.cfg.use_p1_sink_masking:
+            # P_0: treat all spans as candidates (s_max = 0 -> w_birth = 1.0) so entities
+            # appearing after frames 0..2 also receive entity memory (v2 spec Section 4.3).
+            if self.cfg.track_p0_entities or self.cfg.use_p1_sink_masking:
                 uniform_w = torch.ones(valid_len, dtype=torch.float32)
                 for sp in spans:
                     toks = span_tokens.get(sp.text)
@@ -132,16 +302,25 @@ class EntityBank:
                             token_indices=toks,
                             birth_weights=uniform_w[toks],
                             token_embeds=embeds_cpu[toks],
+                            number=sp.number,
+                            gender_hint=sp.gender_hint,
                         ))
         else:
             birth_w = compute_token_birth_weights(
                 embeds_cpu, valid_len, self.prompt_history_embeds, self.cfg.w_lo, self.cfg.w_hi
             )
             existing_heads = {rec.head for rec in self.entities.values() if rec.status != "evicted"}
+            existing_names = {rec.name.strip().lower() for rec in self.entities.values() if rec.status != "evicted"}
             for sp in spans:
                 toks = span_tokens.get(sp.text)
-                if not toks or sp.head in existing_heads:
+                if not toks:
                     continue
+                if self.cfg.dedup_by_full_name:
+                    if sp.text.strip().lower() in existing_names:
+                        continue
+                else:
+                    if sp.head in existing_heads:
+                        continue
                 mean_w = float(birth_w[toks].mean().item())
                 if mean_w > self.cfg.tau_birth:
                     self.candidates.append(NewbornCandidate(
@@ -150,10 +329,13 @@ class EntityBank:
                         token_indices=toks,
                         birth_weights=birth_w[toks],
                         token_embeds=embeds_cpu[toks],
+                        number=sp.number,
+                        gender_hint=sp.gender_hint,
                     ))
 
         self.prompt_history_clean.append(cleaned)
         self.prompt_history_embeds.append((embeds_cpu, valid_len))
+        return self.current_switch_mode
 
     def record_cross_attn(self, block_idx: int, centered_attn: torch.Tensor) -> None:
         """Store head-averaged spatially centered cross-attn `[B, F*frame_seqlen, L_valid]`."""
@@ -161,8 +343,8 @@ class EntityBank:
             return
         self._probe_maps[block_idx] = centered_attn[0].detach().float().cpu()
 
-    def finalize_block_probe(self, num_frames: int) -> None:
-        """Evaluate accumulated probe layers across the block and latch pending clean-pass captures."""
+    def finalize_block_probe(self, num_frames: int, block_start_frame: int = 0) -> None:
+        """Evaluate probe layers across the block using fixed top-M_min frame score & adaptive foreground mask."""
         if not self._probe_maps or not self.candidates:
             self._probe_maps.clear()
             return
@@ -173,6 +355,8 @@ class EntityBank:
         l_valid = stacked.shape[1]
         fs = self.cfg.frame_seqlen
         stacked_f = stacked.view(num_frames, fs, l_valid)
+        k_score = min(self.cfg.m_min, fs)
+        m_max_cap = min(self.cfg.m_max, fs)
 
         for cand in self.candidates:
             idx_t = torch.tensor(cand.token_indices, dtype=torch.long)
@@ -181,26 +365,33 @@ class EntityBank:
 
             other_mask = torch.ones(l_valid, dtype=torch.bool)
             other_mask[idx_t] = False
-            n_other = max(1, int(other_mask.sum().item()))
 
             pos_map = (stacked_f[:, :, idx_t] * w_t.view(1, 1, -1)).sum(dim=-1) / w_sum
             if other_mask.any():
-                neg_map = stacked_f[:, :, other_mask].sum(dim=-1) / n_other
+                neg_map = stacked_f[:, :, other_mask].max(dim=-1).values
             else:
                 neg_map = torch.zeros_like(pos_map)
 
             scores = pos_map - self.cfg.mu_contrast * neg_map  # [F, frame_seqlen]
-            m_cap = min(self.cfg.m_max, fs)
-            top_vals, top_idx = torch.topk(scores, k=m_cap, dim=-1)
-            frame_scores = top_vals.mean(dim=-1)
+            # Size-independent frame score: mean of fixed top-M_min patches (v2 spec Section 4.4)
+            top_min_vals, _ = torch.topk(scores, k=k_score, dim=-1)
+            frame_scores = top_min_vals.mean(dim=-1)
 
             best_f = int(torch.argmax(frame_scores).item())
             best_f_score = float(frame_scores[best_f].item())
             if best_f_score > cand.best_score:
+                f_scores = scores[best_f]
+                mu_s = float(f_scores.mean().item())
+                sigma_s = float(f_scores.std().item())
+                above_cnt = int((f_scores > (mu_s + self.cfg.kappa_mask * sigma_s)).sum().item())
+                m_mask = max(k_score, min(m_max_cap, above_cnt))
+                _, top_idx = torch.topk(f_scores, k=m_mask, dim=-1)
+
                 cand.best_score = best_f_score
                 cand.pending_capture = True
                 cand.pending_f_star = best_f
-                cand.pending_spatial_idx = top_idx[best_f].to(torch.int16).cpu()
+                cand.pending_global_frame = block_start_frame + best_f
+                cand.pending_spatial_idx = top_idx.to(torch.int16).cpu()
 
     def capture_clean_block_kv(
         self,
@@ -208,7 +399,7 @@ class EntityBank:
         k_unroped: torch.Tensor,
         v: torch.Tensor,
     ) -> None:
-        """Slice pre-RoPE `(k, v)` on the 5th clean pass (`context_timestep == 0`)."""
+        """Slice pre-RoPE `(k, v)` on the clean pass (`t = 0`), overwriting previous capture & live bank copy."""
         if not self.capture_clean_pass or not self.candidates:
             return
 
@@ -226,21 +417,127 @@ class EntityBank:
             cand.best_k[block_idx] = k_slice
             cand.best_v[block_idx] = v_slice
             cand.best_spatial_idx = cand.pending_spatial_idx
+            cand.best_global_frame = cand.pending_global_frame
+            # If already promoted intra-segment, update or append diverse view on live bank copy
+            if cand.promoted_entity_id is not None and cand.promoted_entity_id in self.entities:
+                rec = self.entities[cand.promoted_entity_id]
+                new_box = compute_spatial_box(cand.best_spatial_idx, self.cfg.grid_h, self.cfg.grid_w)
+                if self.cfg.max_views_per_entity <= 1 or not rec.views:
+                    rec.spatial_idx = cand.best_spatial_idx
+                    rec.src_box = new_box
+                    rec.k_blocks[block_idx] = k_slice
+                    rec.v_blocks[block_idx] = v_slice
+                    if rec.views:
+                        rec.views[0].spatial_idx = cand.best_spatial_idx
+                        rec.views[0].src_box = new_box
+                        rec.views[0].k_blocks[block_idx] = k_slice
+                        rec.views[0].v_blocks[block_idx] = v_slice
+                else:
+                    # Multi-view update: build/append a distinct view if key prototype differs
+                    target_view = rec.views[-1]
+                    if block_idx == 0:
+                        proto = F.normalize(k_slice.float().mean(dim=1).flatten().cpu(), dim=0)
+                        sims = [
+                            float(F.cosine_similarity(proto.unsqueeze(0), v_obj.key_proto.unsqueeze(0)).item())
+                            for v_obj in rec.views
+                            if v_obj.key_proto is not None
+                        ]
+                        is_diverse = (not sims) or (max(sims) < self.cfg.view_diversity_cos_thresh)
+                        if is_diverse and len(rec.views) < self.cfg.max_views_per_entity:
+                            target_view = EntityView(
+                                spatial_idx=cand.best_spatial_idx,
+                                src_box=new_box,
+                                k_blocks={},
+                                v_blocks={},
+                                key_proto=proto,
+                            )
+                            rec.views.append(target_view)
+                        else:
+                            target_view.spatial_idx = cand.best_spatial_idx
+                            target_view.src_box = new_box
+                            target_view.key_proto = proto
+                    target_view.k_blocks[block_idx] = k_slice
+                    target_view.v_blocks[block_idx] = v_slice
+                rec.quota = min(rec.quota, rec.stored_tokens)
 
     def clear_pending_captures(self) -> None:
         for cand in self.candidates:
             cand.pending_capture = False
 
+    def maybe_activate_intra_segment(self, local_window_start_frame: int) -> None:
+        """Promote any candidate whose captured frame `f*` has left `K_local` (v2 spec Section 4.4 & 4.8)."""
+        if not self.cfg.enable_intra_segment_activation or not self.candidates:
+            return
+        promoted_any = False
+        for cand in self.candidates:
+            if cand.promoted_entity_id is not None:
+                continue
+            if cand.best_spatial_idx is None or len(cand.best_k) == 0 or cand.best_global_frame < 0:
+                continue
+            if cand.best_global_frame < local_window_start_frame:
+                eid = self._next_entity_id
+                self._next_entity_id += 1
+                rec = EntityRecord(
+                    entity_id=eid,
+                    name=cand.name,
+                    head=cand.head,
+                    birth_segment=self.current_segment_idx,
+                    token_embeds=cand.token_embeds,
+                    spatial_idx=cand.best_spatial_idx,
+                    k_blocks=dict(cand.best_k),
+                    v_blocks=dict(cand.best_v),
+                    last_active_segment=self.current_segment_idx,
+                    status="active",
+                    quota=0,
+                    number=cand.number,
+                    gender_hint=cand.gender_hint,
+                    src_box=compute_spatial_box(cand.best_spatial_idx, self.cfg.grid_h, self.cfg.grid_w),
+                )
+                self.entities[eid] = rec
+                cand.promoted_entity_id = eid
+                if eid not in self.active_ids:
+                    self.active_ids.append(eid)
+                promoted_any = True
+                self.telemetry["events"].append({
+                    "segment": self.current_segment_idx,
+                    "event": "intra_segment_activated",
+                    "entity_id": eid,
+                    "name": cand.name,
+                    "f_star": cand.best_global_frame,
+                    "tokens": rec.stored_tokens,
+                })
+        if promoted_any and self.active_ids:
+            rel_scores = {eid: 1.0 for eid in self.active_ids}
+            last_seg_map = {eid: self.entities[eid].last_active_segment for eid in self.active_ids}
+            max_tok_map = {eid: self.entities[eid].stored_tokens for eid in self.active_ids}
+            alloc, demoted = allocate_bounded_quotas(
+                self.active_ids, rel_scores, last_seg_map,
+                b_ent=self.cfg.b_ent, m_min=self.cfg.m_min, m_max=self.cfg.m_max,
+                entity_max_tokens=max_tok_map,
+            )
+            self.active_ids = list(alloc.keys())
+            for eid in self.active_ids:
+                self.entities[eid].status = "active"
+                self.entities[eid].quota = min(alloc[eid], self.entities[eid].stored_tokens)
+            for eid in demoted:
+                self.entities[eid].status = "dormant"
+                self.entities[eid].quota = 0
+                if eid not in self.dormant_ids:
+                    self.dormant_ids.append(eid)
+
     def _promote_candidates_from_prev_segment(self) -> None:
         prev_seg = self.current_segment_idx
         for cand in self.candidates:
+            if cand.promoted_entity_id is not None:
+                continue  # Already promoted intra-segment
             if cand.best_spatial_idx is None or len(cand.best_k) == 0:
                 continue
             if prev_seg == 0 and self.cfg.use_p1_sink_masking:
                 self.p1_sink_entities.append((
                     cand.name, cand.head, cand.token_embeds, cand.best_spatial_idx.long(),
                 ))
-                continue
+                if not self.cfg.track_p0_entities:
+                    continue
 
             eid = self._next_entity_id
             self._next_entity_id += 1
@@ -256,6 +553,9 @@ class EntityBank:
                 last_active_segment=prev_seg,
                 status="dormant",
                 quota=0,
+                number=cand.number,
+                gender_hint=cand.gender_hint,
+                src_box=compute_spatial_box(cand.best_spatial_idx, self.cfg.grid_h, self.cfg.grid_w),
             )
             self.entities[eid] = rec
             self.dormant_ids.append(eid)
@@ -277,23 +577,35 @@ class EntityBank:
         shot_ids: List[int] = []
         dormant_ids: List[int] = []
 
-        for eid, rec in list(self.entities.items()):
-            if rec.status == "evicted":
-                continue
+        live_records = [rec for rec in self.entities.values() if rec.status != "evicted"]
+        coref_info = [
+            {
+                "entity_id": rec.entity_id,
+                "name": rec.name,
+                "head": rec.head,
+                "prev_was_active": (rec.status == "active"),
+                "last_active_segment": rec.last_active_segment,
+                "number": rec.number,
+                "gender_hint": rec.gender_hint,
+            }
+            for rec in live_records
+        ]
+        coref_map = resolve_entity_specific_coreference(
+            coref_info,
+            cleaned_prompt,
+            enable_coref=self.cfg.enable_coref,
+            enable_shot_filter=self.cfg.enable_shot_presence_filter,
+            w_coref=self.cfg.w_coref,
+        )
+
+        for rec in live_records:
+            eid = rec.entity_id
             omega_lex = compute_entity_lexical_persistence(
                 rec.token_embeds, cur_embeds_valid, self.cfg.w_lo, self.cfg.w_hi
             )
-            omega_coref, shot_allowed = detect_coreference_and_presence(
-                rec.name,
-                rec.head,
-                cleaned_prompt,
-                prev_was_active=(rec.status == "active"),
-                enable_coref=self.cfg.enable_coref,
-                enable_shot_filter=self.cfg.enable_shot_presence_filter,
-                w_coref=self.cfg.w_coref,
-            )
+            omega_coref, shot_allowed = coref_map[eid]
             omega_bar = max(omega_lex, omega_coref)
-            r_e = omega_bar > self.cfg.tau_ref
+            r_e = omega_bar >= self.cfg.tau_ref
             s_e = r_e and shot_allowed
 
             if s_e:
@@ -303,6 +615,7 @@ class EntityBank:
                 dormant_ids.append(eid)
 
         last_seg_map = {eid: self.entities[eid].last_active_segment for eid in shot_ids}
+        max_tok_map = {eid: self.entities[eid].stored_tokens for eid in shot_ids}
         alloc, overflow_demoted = allocate_bounded_quotas(
             shot_ids,
             rel_scores,
@@ -310,16 +623,8 @@ class EntityBank:
             b_ent=self.cfg.b_ent,
             m_min=self.cfg.m_min,
             m_max=self.cfg.m_max,
+            entity_max_tokens=max_tok_map,
         )
-
-        # Cap active slots at remaining in-distribution Wan2.1 temporal gap [3..11] (9 slots max)
-        max_slots = max(1, (self.cfg.rope_max_frames - self.cfg.local_attn_size) )
-        if self.cfg.rope_slot_mode == "per_entity" and len(alloc) > max_slots:
-            keep_ids = sorted(alloc.keys(), key=lambda i: rel_scores[i], reverse=True)[:max_slots]
-            for extra in list(alloc.keys()):
-                if extra not in keep_ids:
-                    alloc.pop(extra)
-                    overflow_demoted.append(extra)
 
         self.active_ids = list(alloc.keys())
         for eid in self.active_ids:
@@ -382,33 +687,89 @@ class EntityBank:
             "dormant_tokens": dorm_tok_total,
         })
 
-    def get_active_entity_kv(
+    def get_active_entity_kv_with_layout(
         self,
         block_idx: int,
         device: torch.device,
         dtype: torch.dtype,
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Gather active entity `(k_unroped, v, temporal_slots, spatial_idx)` for block `block_idx`."""
-        if not self.active_ids:
+    ) -> Optional[
+        Tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            List[Tuple[int, int, Optional[Tuple[int, int, int, int]]]],
+        ]
+    ]:
+        """Gather active entity `(k_unroped, v, temporal_slots, spatial_idx, ent_slices)` for `block_idx`.
+
+        Supports multi-view records, 2D spatial RoPE remapping (`B_src -> B_tgt`, optional `mirror_x`),
+        and returns `(s0, s1, target_box)` slices for region-gated SDPA masking.
+        """
+        if not self.should_inject_entities():
             return None
 
         k_parts, v_parts, t_parts, s_parts = [], [], [], []
+        ent_slices: List[Tuple[int, int, Optional[Tuple[int, int, int, int]]]] = []
+        cursor = 0
+
         for slot_offset, eid in enumerate(self.active_ids):
             rec = self.entities[eid]
-            q_n = min(rec.quota, rec.stored_tokens)
-            if q_n <= 0 or block_idx not in rec.k_blocks:
+            q_total = min(rec.quota, rec.stored_tokens)
+            if q_total <= 0:
                 continue
-            k_part = rec.k_blocks[block_idx][:, :q_n].to(device=device, dtype=dtype)
-            v_part = rec.v_blocks[block_idx][:, :q_n].to(device=device, dtype=dtype)
-            s_part = rec.spatial_idx[:q_n].to(device=device, dtype=torch.long)
 
-            slot = self.cfg.sink_frames if self.cfg.rope_slot_mode == "shared" else (self.cfg.sink_frames + slot_offset)
-            t_part = torch.full((q_n,), slot, device=device, dtype=torch.long)
+            # Collect views that have this block_idx populated
+            avail_views = [vw for vw in rec.views if block_idx in vw.k_blocks and vw.spatial_idx.numel() > 0]
+            if not avail_views:
+                if block_idx in rec.k_blocks and rec.spatial_idx.numel() > 0:
+                    avail_views = [
+                        EntityView(
+                            spatial_idx=rec.spatial_idx,
+                            src_box=rec.src_box or compute_spatial_box(rec.spatial_idx, self.cfg.grid_h, self.cfg.grid_w),
+                            k_blocks=rec.k_blocks,
+                            v_blocks=rec.v_blocks,
+                        )
+                    ]
+                else:
+                    continue
 
-            k_parts.append(k_part)
-            v_parts.append(v_part)
-            t_parts.append(t_part)
-            s_parts.append(s_part)
+            n_views = len(avail_views)
+            per_view_base = q_total // n_views
+            rem = q_total - per_view_base * n_views
+
+            ent_start = cursor
+            # Fixed-layout entity temporal slots strictly inside [S, S+2] (zero overlap with K_local/Q)
+            slot = self.cfg.sink_frames if self.cfg.rope_slot_mode == "shared" else (self.cfg.sink_frames + (slot_offset % 3))
+
+            for v_i, vw in enumerate(avail_views):
+                v_take = min(int(vw.spatial_idx.numel()), per_view_base + (1 if v_i < rem else 0))
+                if v_take <= 0:
+                    continue
+                k_part = vw.k_blocks[block_idx][:, :v_take].to(device=device, dtype=dtype)
+                v_part = vw.v_blocks[block_idx][:, :v_take].to(device=device, dtype=dtype)
+                s_part = vw.spatial_idx[:v_take].to(device=device, dtype=torch.long)
+
+                if self.cfg.enable_spatial_rope_remap and (rec.target_box is not None or rec.mirror_x):
+                    tgt_box = rec.target_box if rec.target_box is not None else vw.src_box
+                    s_part = remap_spatial_indices(
+                        s_part,
+                        src_box=vw.src_box,
+                        tgt_box=tgt_box,
+                        grid_h=self.cfg.grid_h,
+                        grid_w=self.cfg.grid_w,
+                        mirror_x=rec.mirror_x,
+                    )
+
+                t_part = torch.full((v_take,), slot, device=device, dtype=torch.long)
+                k_parts.append(k_part)
+                v_parts.append(v_part)
+                t_parts.append(t_part)
+                s_parts.append(s_part)
+                cursor += v_take
+
+            if cursor > ent_start:
+                ent_slices.append((ent_start, cursor, rec.target_box))
 
         if not k_parts:
             return None
@@ -417,7 +778,20 @@ class EntityBank:
             torch.cat(v_parts, dim=1),
             torch.cat(t_parts, dim=0),
             torch.cat(s_parts, dim=0),
+            ent_slices,
         )
+
+    def get_active_entity_kv(
+        self,
+        block_idx: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Gather active entity `(k_unroped, v, temporal_slots, spatial_idx)` for block `block_idx`."""
+        packed = self.get_active_entity_kv_with_layout(block_idx, device=device, dtype=dtype)
+        if packed is None:
+            return None
+        return packed[0], packed[1], packed[2], packed[3]
 
     def record_active_attention_size(self, num_tokens: int) -> None:
         if num_tokens > int(self.telemetry["max_active_kv_tokens"]):

@@ -316,7 +316,31 @@ if _base_found:
 if _lora_found:
     config.lora_ckpt = _lora_found
 
-device = torch.device("cuda")
+# Guard peft against incompatible preinstalled torchao (e.g. Kaggle torchao==0.10.0 vs peft>=0.16 check)
+try:
+    import peft.import_utils as _piu_ao
+    _orig_ao_fn = getattr(_piu_ao, "is_torchao_available", None)
+    if callable(_orig_ao_fn):
+        def _safe_ao_fn():
+            try:
+                return bool(_orig_ao_fn())
+            except Exception:
+                return False
+        _piu_ao.is_torchao_available = _safe_ao_fn
+        for _mn_ao in ("peft.tuners.lora.torchao", "peft.tuners.lora.model", "peft.tuners.lora.config", "peft.tuners.tuners_utils", "peft.mapping_func"):
+            try:
+                _m_ao = _importlib.import_module(_mn_ao)
+                if hasattr(_m_ao, "is_torchao_available"):
+                    setattr(_m_ao, "is_torchao_available", _safe_ao_fn)
+                if hasattr(_m_ao, "dispatch_torchao") and hasattr(_m_ao.dispatch_torchao, "__globals__"):
+                    _m_ao.dispatch_torchao.__globals__["is_torchao_available"] = _safe_ao_fn
+            except Exception:
+                pass
+except Exception:
+    pass
+
+torch.cuda.set_device(0)
+device = torch.device("cuda:0")
 MODEL_DTYPE = {dtype_expr}
 TOTAL_VRAM_GB = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
 low_memory = (TOTAL_VRAM_GB < 40.0) or (get_cuda_free_memory_gb(device) < 40.0)
@@ -565,10 +589,16 @@ _ipy_display(_IPyMD(
 ))
 
 _kw_root = "/kaggle/working"
-for _dl_f in [_csv_per_video_out, _csv_compare_out, _json_out, TELEMETRY_PATH, _zip_all_out] + _mp4_files:
-    if _dl_f and os.path.exists(_dl_f):
-        _rel = os.path.relpath(_dl_f, _kw_root) if os.path.abspath(_dl_f).startswith(_kw_root) else _dl_f
-        _ipy_display(_FileLink(_rel))
+if os.path.exists(_kw_root):
+    _prev_cwd5 = os.getcwd()
+    try:
+        os.chdir(_kw_root)
+        for _dl_f in [_csv_per_video_out, _csv_compare_out, _json_out, TELEMETRY_PATH, _zip_all_out] + _mp4_files:
+            if _dl_f and os.path.exists(_dl_f):
+                _rel = os.path.relpath(_dl_f, _kw_root) if os.path.abspath(_dl_f).startswith(_kw_root) else _dl_f
+                _ipy_display(_FileLink(_rel))
+    finally:
+        os.chdir(_prev_cwd5)
 '''
 
     return f'''# ============================================================================
@@ -632,6 +662,8 @@ import types
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ["HF_HOME"] = "/tmp/hf_cache"
+os.environ["TORCH_HOME"] = "/tmp/torch_cache"
+os.environ["XDG_CACHE_HOME"] = "/tmp/xdg_cache"
 
 IN_KAGGLE = os.path.exists("/kaggle/working")
 RUN_ENV_INSTALL = IN_KAGGLE
@@ -657,6 +689,17 @@ if RUN_ENV_INSTALL:
         "imageio", "imageio-ffmpeg", "huggingface_hub", "easydict", "matplotlib",
     ]
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q"] + _pkgs)
+    try:
+        import importlib.metadata as _ilm_ao
+        _ao_ver = _ilm_ao.version("torchao")
+        _ao_parts = [int(_x) for _x in re.findall(r"\\d+", _ao_ver)[:2]]
+        if len(_ao_parts) >= 2 and (_ao_parts[0], _ao_parts[1]) < (0, 16):
+            print(f"[Kaggle Setup] Removing incompatible preinstalled torchao=={{_ao_ver}}...")
+            subprocess.call([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"])
+            for _k_ao in [k for k in list(sys.modules.keys()) if k == "torchao" or k.startswith("torchao.")]:
+                sys.modules.pop(_k_ao, None)
+    except Exception:
+        pass
 {_REPO_HELPER_CODE}
 _kaggle_repo_cands = []
 if os.path.exists("/kaggle/input"):
@@ -754,10 +797,16 @@ print(f"\\n[Kaggle Preview ({PREVIEW_INDEX+1}/{len(_avail_mp4s)})] {_preview_pat
 _ipy_display(_IPyVideo(_preview_path, embed=True, width=720))
 
 _kw_root = "/kaggle/working"
-print("\\n[Downloadable MP4s in /kaggle/working]:")
-for _vp in _avail_mp4s:
-    _rel = os.path.relpath(_vp, _kw_root) if os.path.abspath(_vp).startswith(_kw_root) else _vp
-    _ipy_display(_FileLink(_rel))
+if os.path.exists(_kw_root):
+    _prev_cwd4 = os.getcwd()
+    try:
+        os.chdir(_kw_root)
+        print("\\n[Downloadable MP4s in /kaggle/working]:")
+        for _vp in _avail_mp4s:
+            _rel = os.path.relpath(_vp, _kw_root) if os.path.abspath(_vp).startswith(_kw_root) else _vp
+            _ipy_display(_FileLink(_rel))
+    finally:
+        os.chdir(_prev_cwd4)
 '''
     cell_5 = _shared_benchmark_cell("kaggle")
     return _write_nb(OUT_KAGGLE, md_lines, [cell_0, cell_1, cell_2, cell_3, cell_4, cell_5], colab_gpu="T4")

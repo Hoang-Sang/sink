@@ -148,6 +148,55 @@ class LowMemWanTextEncoder(torch.nn.Module):
         return {"prompt_embeds": context.to(device=self.out_device, dtype=self.out_dtype)}
 
 
+def patch_peft_torchao_compat() -> bool:
+    """Guard peft against incompatible preinstalled torchao (e.g. Kaggle torchao==0.10.0 vs peft>=0.16 check)."""
+    import importlib
+
+    try:
+        piu = importlib.import_module("peft.import_utils")
+    except Exception:
+        return False
+    orig_fn = getattr(piu, "is_torchao_available", None)
+    if not callable(orig_fn):
+        return False
+
+    def _safe_is_torchao_available() -> bool:
+        try:
+            return bool(orig_fn())
+        except Exception:
+            return False
+
+    piu.is_torchao_available = _safe_is_torchao_available
+    for mn in (
+        "peft.tuners.lora.torchao",
+        "peft.tuners.lora.model",
+        "peft.tuners.lora.config",
+        "peft.tuners.tuners_utils",
+        "peft.mapping_func",
+    ):
+        try:
+            m = importlib.import_module(mn)
+            if hasattr(m, "is_torchao_available"):
+                setattr(m, "is_torchao_available", _safe_is_torchao_available)
+            if hasattr(m, "dispatch_torchao") and hasattr(m.dispatch_torchao, "__globals__"):
+                m.dispatch_torchao.__globals__["is_torchao_available"] = _safe_is_torchao_available
+        except Exception:
+            pass
+    for mname, mobj in list(sys.modules.items()):
+        if mname.startswith("peft.") and mobj is not None:
+            if hasattr(mobj, "is_torchao_available"):
+                try:
+                    setattr(mobj, "is_torchao_available", _safe_is_torchao_available)
+                except Exception:
+                    pass
+            if hasattr(mobj, "dispatch_torchao") and hasattr(mobj.dispatch_torchao, "__globals__"):
+                try:
+                    mobj.dispatch_torchao.__globals__["is_torchao_available"] = _safe_is_torchao_available
+                except Exception:
+                    pass
+    return True
+
+
 def load_anchor_forcing_pipeline(
     config,
     device: torch.device,
@@ -199,6 +248,7 @@ def load_anchor_forcing_pipeline(
 
     lora_enabled = False
     if getattr(config, "adapter", None) and configure_lora_for_model is not None:
+        patch_peft_torchao_compat()
         gen.model = configure_lora_for_model(
             gen.model, model_name="generator", lora_config=config.adapter, is_main_process=True
         )
@@ -335,27 +385,41 @@ def run_baseline_interactive(
 
 
 def save_video_mp4_safe(path: str, frames_thwc, fps: int = 16) -> None:
-    """Write THWC uint8 frames to MP4 with imageio.v3 -> imageio -> torchvision fallback."""
+    """Atomically write THWC uint8 frames to MP4 (.tmp.mp4 -> os.replace) with multi-backend fallback."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     arr = (
         frames_thwc.detach().cpu().to(torch.uint8).numpy()
         if isinstance(frames_thwc, torch.Tensor)
         else np.asarray(frames_thwc, dtype=np.uint8)
     )
+    arr = np.ascontiguousarray(arr, dtype=np.uint8)
+    tmp_path = path + ".tmp.mp4"
+    if os.path.exists(tmp_path):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
     try:
         import imageio.v3 as iio
-        iio.imwrite(path, arr, fps=fps, codec="libx264")
-        return
+        iio.imwrite(tmp_path, arr, fps=fps, codec="libx264")
+        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1024:
+            os.replace(tmp_path, path)
+            return
     except Exception:
         pass
     try:
         import imageio
-        writer = imageio.get_writer(path, fps=fps, codec="libx264")
-        for frame in arr:
-            writer.append_data(frame)
-        writer.close()
-        return
+        writer = imageio.get_writer(tmp_path, fps=fps, codec="libx264")
+        try:
+            for frame in arr:
+                writer.append_data(frame)
+        finally:
+            writer.close()
+        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 1024:
+            os.replace(tmp_path, path)
+            return
     except Exception:
         pass
     from torchvision.io import write_video
-    write_video(path, torch.from_numpy(arr), fps=fps)
+    write_video(tmp_path, torch.from_numpy(arr), fps=fps)
+    os.replace(tmp_path, path)

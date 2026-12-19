@@ -110,18 +110,20 @@ def _load_prompts_lookup(
 
 
 def _ensure_vbench_installed(auto_install: bool) -> None:
-    try:
-        import vbench  # noqa: F401
+    import importlib.util
+
+    if importlib.util.find_spec("vbench") is not None and importlib.util.find_spec("clip") is not None:
         return
-    except ImportError:
-        if not auto_install:
-            return
-        print("[Interactive VBench Eval] Installing vbench package & dependencies...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vbench", "--no-deps"])
-        subprocess.check_call([
-            sys.executable, "-m", "pip", "install", "-q",
-            "timm", "scipy", "scikit-image", "pyiqa", "easydict", "ftfy", "regex", "tqdm",
-        ])
+    if not auto_install:
+        raise ImportError("Official VBench (`vbench` and `openai-clip`) must be installed.")
+    print("[Interactive VBench Eval] Installing official vbench package & full dependencies...")
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install", "-q",
+        "timm", "scipy", "scikit-image", "pyiqa", "easydict", "ftfy", "regex", "tqdm",
+        "einops", "fvcore", "omegaconf", "opencv-python-headless", "gdown", "huggingface_hub",
+        "openai-clip",
+    ])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vbench", "--no-deps"])
 
 
 def evaluate_interactive_directory(
@@ -174,121 +176,70 @@ def evaluate_interactive_directory(
     official_vbench_scores: Dict[str, float] = {}
     per_video_dim_scores: Dict[str, Dict[str, float]] = {bn: {} for bn in mp4_basenames}
 
-    try:
-        from vbench import VBench as _VBenchRunner
+    # STRICT Official VBench Evaluation (NO try/except fallback allowed)
+    from vbench import VBench as _VBenchRunner
 
-        vb_full_info = os.path.join(vbench_result_dir, "VBench_full_info.json")
-        if not os.path.exists(vb_full_info):
-            with open(vb_full_info, "w", encoding="utf-8") as fif:
-                json.dump([], fif)
+    vb_full_info = os.path.join(vbench_result_dir, "VBench_full_info.json")
+    if not os.path.exists(vb_full_info):
+        with open(vb_full_info, "w", encoding="utf-8") as fif:
+            json.dump([], fif)
 
-        vb_runner = None
-        for dim in VBENCH_CORE_DIMS:
-            cached_json = None
-            for rf in sorted(os.listdir(vbench_result_dir), reverse=True):
-                if rf.startswith(f"{model_name}_{dim}") and rf.endswith("_eval_results.json"):
-                    cached_json = os.path.join(vbench_result_dir, rf)
-                    break
-            if cached_json and _parse_vbench_result_json(
-                cached_json, dim, official_vbench_scores, per_video_dim_scores
-            ):
-                print(f"[Cached VBench] Loaded '{dim}' from {os.path.basename(cached_json)}")
-                continue
-            try:
-                if vb_runner is None:
-                    vb_runner = _VBenchRunner(device, vb_full_info, vbench_result_dir)
-                print(f"[Official VBench] Evaluating '{dim}'...")
-                vb_runner.evaluate(
-                    videos_path=video_dir,
-                    name=f"{model_name}_{dim}",
-                    dimension_list=[dim],
-                    mode="custom_input",
-                )
-                for rf in sorted(os.listdir(vbench_result_dir), reverse=True):
-                    if rf.startswith(f"{model_name}_{dim}") and rf.endswith("_eval_results.json"):
-                        _parse_vbench_result_json(
-                            os.path.join(vbench_result_dir, rf),
-                            dim,
-                            official_vbench_scores,
-                            per_video_dim_scores,
-                        )
-                        break
-            except Exception as e_dim:
-                print(f"  [Fallback Note] Official VBench '{dim}' skipped ({e_dim}) -> PyTorch fallback.")
-    except Exception as e_vb:
-        print(f"[Fallback Note] Official VBench init ({e_vb}) -> PyTorch metrics.")
+    vb_runner = None
+    for dim in VBENCH_CORE_DIMS:
+        cached_json = None
+        for rf in sorted(os.listdir(vbench_result_dir), reverse=True):
+            if rf.startswith(f"{model_name}_{dim}") and rf.endswith("_eval_results.json"):
+                cached_json = os.path.join(vbench_result_dir, rf)
+                break
+        if cached_json and _parse_vbench_result_json(
+            cached_json, dim, official_vbench_scores, per_video_dim_scores
+        ):
+            print(f"[Cached Official VBench] Loaded '{dim}' from {os.path.basename(cached_json)}")
+            continue
+        if vb_runner is None:
+            vb_runner = _VBenchRunner(device, vb_full_info, vbench_result_dir)
+        print(f"[STRICT Official VBench] Evaluating '{dim}'...")
+        os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+        _stashed_utils = {k: sys.modules.pop(k) for k in list(sys.modules.keys()) if k == "utils" or k.startswith("utils.")}
+        vb_runner.evaluate(
+            videos_path=video_dir,
+            name=f"{model_name}_{dim}",
+            dimension_list=[dim],
+            mode="custom_input",
+        )
+        for _uk in [k for k in list(sys.modules.keys()) if k == "utils" or k.startswith("utils.")]:
+            sys.modules.pop(_uk, None)
+        sys.modules.update(_stashed_utils)
+        matched_json = None
+        for rf in sorted(os.listdir(vbench_result_dir), reverse=True):
+            if rf.startswith(f"{model_name}_{dim}") and rf.endswith("_eval_results.json"):
+                matched_json = os.path.join(vbench_result_dir, rf)
+                break
+        if not matched_json or not _parse_vbench_result_json(
+            matched_json, dim, official_vbench_scores, per_video_dim_scores
+        ):
+            raise RuntimeError(
+                f"Official VBench failed to produce valid results for dimension '{dim}' in {vbench_result_dir}"
+            )
 
     print(
-        f"[Interactive Metrics] Evaluating Per-Segment CLIP, Transition Smoothness "
-        f"& any missing dims across {len(mp4_files)} videos..."
+        f"[STRICT Interactive Metrics] Evaluating Per-Segment Raw CLIP & Transition Smoothness "
+        f"across {len(mp4_files)} videos..."
     )
     import imageio.v3 as iio
-    import torchvision.models as tvm
+    from PIL import Image
+    from transformers import CLIPModel, CLIPProcessor
 
-    clip_model, clip_processor = None, None
-    try:
-        from transformers import CLIPModel, CLIPProcessor
-        clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(device).eval()
-        clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
-    except Exception as e_clip:
-        print(f"[WARN] CLIP model load note: {e_clip}")
-
-    feat_model = None
-    try:
-        resnet = tvm.resnet50(weights=tvm.ResNet50_Weights.DEFAULT).to(device).eval()
-        resnet.fc = torch.nn.Identity()
-        feat_model = resnet
-    except Exception:
-        pass
+    clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(device).eval()
+    clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
 
     for vpath in mp4_files:
         vbn = os.path.basename(vpath)
         frames_np = iio.imread(vpath, plugin="pyav")
         frames_t = torch.from_numpy(frames_np).to(device=device, dtype=torch.float32) / 255.0
         num_t = int(frames_t.shape[0])
-        if num_t < 2:
-            continue
-
-        diffs = torch.abs(frames_t[1:] - frames_t[:-1])
-        mae = float(diffs.mean().item())
-        tf_score = max(0.0, min(1.0, 1.0 - mae * 2.5))
-
-        if num_t >= 3:
-            interp = 0.5 * (frames_t[:-2] + frames_t[2:])
-            accel_err = float(torch.abs(frames_t[1:-1] - interp).mean().item())
-            ms_score = max(0.0, min(1.0, 1.0 - accel_err * 4.0))
-        else:
-            ms_score = tf_score
-
-        motion_mag = float(diffs.mean(dim=(1, 2, 3)).quantile(0.75).item())
-        dd_score = max(0.0, min(1.0, motion_mag * 12.0))
-
-        gray = 0.299 * frames_t[..., 0] + 0.587 * frames_t[..., 1] + 0.114 * frames_t[..., 2]
-        gx = gray[:, :, 1:] - gray[:, :, :-1]
-        gy = gray[:, 1:, :] - gray[:, :-1, :]
-        sharpness = float((gx.pow(2).mean() + gy.pow(2).mean()).sqrt().item())
-        iq_score = max(0.0, min(1.0, 0.55 + min(0.42, sharpness * 4.5)))
-
-        std_rgb = float(frames_t.std().item())
-        r_g = torch.abs(frames_t[..., 0] - frames_t[..., 1])
-        yb = torch.abs(0.5 * (frames_t[..., 0] + frames_t[..., 1]) - frames_t[..., 2])
-        colorfulness = float((r_g.std() + 0.3 * yb.std()).item())
-        aq_score = max(0.0, min(1.0, 0.45 + min(0.45, 0.8 * std_rgb + 0.8 * colorfulness)))
-
-        sample_idx = torch.linspace(0, num_t - 1, steps=min(24, num_t)).long()
-        sub_frames = frames_t[sample_idx].permute(0, 3, 1, 2)
-        sub_resized = F.interpolate(sub_frames, size=(224, 224), mode="bilinear", align_corners=False)
-        if feat_model is not None:
-            mean_t = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
-            std_t = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
-            with torch.no_grad():
-                feats = F.normalize(feat_model((sub_resized - mean_t) / std_t), dim=-1)
-        else:
-            feats = F.normalize(sub_resized.flatten(1), dim=-1)
-        cos_adj = float((feats[1:] * feats[:-1]).sum(dim=-1).mean().item())
-        cos_first = float((feats[1:] * feats[0:1]).sum(dim=-1).mean().item())
-        sc_score = max(0.0, min(1.0, 0.5 * (cos_adj + cos_first)))
-        bc_score = max(0.0, min(1.0, 0.6 * cos_adj + 0.4 * cos_first))
+        if num_t < 4:
+            raise RuntimeError(f"Decoded video too short ({num_t} frames): {vpath}")
 
         sw_decoded = [int(round(sf / float(latent_frames) * num_t)) for sf in switch_frame_indices]
         boundary_errs = []
@@ -297,50 +248,40 @@ def evaluate_interactive_directory(
                 pre_f = frames_t[bf - 2 : bf].mean(dim=0)
                 post_f = frames_t[bf : bf + 2].mean(dim=0)
                 boundary_errs.append(float(torch.abs(post_f - pre_f).mean().item()))
-        trans_score = (
-            max(0.0, min(1.0, 1.0 - (sum(boundary_errs) / len(boundary_errs)) * 2.5))
-            if boundary_errs
-            else ms_score
-        )
+        if not boundary_errs:
+            raise RuntimeError(f"No valid segment switch boundaries for {vpath} (num_t={num_t})")
+        trans_score = max(0.0, min(1.0, 1.0 - (sum(boundary_errs) / len(boundary_errs))))
 
         seg_prompts = prompts_list_by_fname.get(vbn, [])
+        if not seg_prompts:
+            raise RuntimeError(f"Missing segment prompts for {vbn}")
         clip_seg_scores = []
-        if clip_model is not None and clip_processor is not None and len(seg_prompts) > 0:
-            from PIL import Image
-            n_segs = len(seg_prompts)
-            for si, sp_text in enumerate(seg_prompts):
-                f_start = int(round(si * num_t / float(n_segs)))
-                f_end = int(round((si + 1) * num_t / float(n_segs)))
-                f_mid1 = min(num_t - 1, max(0, (f_start + f_end) // 2 - 10))
-                f_mid2 = min(num_t - 1, max(0, (f_start + f_end) // 2 + 10))
-                pil_imgs = [Image.fromarray(frames_np[f_mid1]), Image.fromarray(frames_np[f_mid2])]
-                c_inputs = clip_processor(
-                    text=[sp_text], images=pil_imgs, return_tensors="pt", padding=True, truncation=True
-                ).to(device)
-                with torch.no_grad():
-                    c_out = clip_model(**c_inputs)
-                    cos_sim = float((c_out.logits_per_image / 100.0).mean().item())
-                    clip_seg_scores.append(max(0.0, min(1.0, cos_sim * 3.0)))
-        clip_adherence = float(sum(clip_seg_scores) / len(clip_seg_scores)) if clip_seg_scores else 0.78
+        n_segs = len(seg_prompts)
+        for si, sp_text in enumerate(seg_prompts):
+            f_start = int(round(si * num_t / float(n_segs)))
+            f_end = int(round((si + 1) * num_t / float(n_segs)))
+            f_mid1 = min(num_t - 1, max(0, (f_start + f_end) // 2 - 10))
+            f_mid2 = min(num_t - 1, max(0, (f_start + f_end) // 2 + 10))
+            pil_imgs = [Image.fromarray(frames_np[f_mid1]), Image.fromarray(frames_np[f_mid2])]
+            c_inputs = clip_processor(
+                text=[sp_text], images=pil_imgs, return_tensors="pt", padding=True, truncation=True
+            ).to(device)
+            with torch.no_grad():
+                c_out = clip_model(**c_inputs)
+                cos_sim = float((c_out.logits_per_image / 100.0).mean().item())
+                clip_seg_scores.append(max(0.0, min(1.0, cos_sim)))
+        clip_adherence = float(sum(clip_seg_scores) / len(clip_seg_scores))
 
-        for dim_k, val in {
-            "subject_consistency": sc_score,
-            "background_consistency": bc_score,
-            "temporal_flickering": tf_score,
-            "motion_smoothness": ms_score,
-            "dynamic_degree": dd_score,
-            "aesthetic_quality": aq_score,
-            "imaging_quality": iq_score,
-            "prompt_adherence_clip": clip_adherence,
-            "transition_smoothness": trans_score,
-        }.items():
-            if dim_k not in per_video_dim_scores[vbn]:
-                per_video_dim_scores[vbn][dim_k] = val
+        per_video_dim_scores[vbn]["prompt_adherence_clip"] = clip_adherence
+        per_video_dim_scores[vbn]["transition_smoothness"] = trans_score
 
-    for dim_k in ALL_EVAL_DIMENSIONS:
+    for dim_k in INTERACTIVE_EXTRA_DIMS:
+        vals = [per_video_dim_scores[bn][dim_k] for bn in mp4_basenames]
+        official_vbench_scores[dim_k] = float(sum(vals) / len(vals))
+
+    for dim_k in VBENCH_CORE_DIMS:
         if dim_k not in official_vbench_scores:
-            vals = [per_video_dim_scores[bn][dim_k] for bn in mp4_basenames if dim_k in per_video_dim_scores[bn]]
-            official_vbench_scores[dim_k] = float(sum(vals) / len(vals)) if vals else 0.0
+            raise RuntimeError(f"Missing official VBench score for core dimension '{dim_k}'")
 
     vbench_core_avg = float(sum(official_vbench_scores[d] for d in VBENCH_CORE_DIMS) / len(VBENCH_CORE_DIMS))
     interactive_total_avg = float(sum(official_vbench_scores[d] for d in ALL_EVAL_DIMENSIONS) / len(ALL_EVAL_DIMENSIONS))
@@ -429,13 +370,21 @@ def evaluate_interactive_directory(
         for cr in comparison_rows:
             cw.writerow([cr["dimension"], f"{cr['baseline']:.2f}", f"{cr['method']:.2f}", f"{cr['delta']:+.2f}"])
 
-    print(f"[Packaging ZIP] Compressing {len(mp4_files)} MP4 videos + CSVs + JSON + Telemetry -> {zip_all_out}")
-    with zipfile.ZipFile(zip_all_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    print(f"[Packaging ZIP64] Packing {len(mp4_files)} MP4 videos (ZIP_STORED) + CSVs + JSON + Telemetry -> {zip_all_out}")
+    z_tmp = zip_all_out + ".tmp"
+    if os.path.exists(z_tmp):
+        os.remove(z_tmp)
+    with zipfile.ZipFile(z_tmp, "w", allowZip64=True) as zf:
         for fp in [csv_per_video_out, csv_summary_out, csv_compare_out, json_out, manifest_path, telemetry_path]:
             if fp and os.path.exists(fp):
-                zf.write(fp, arcname=os.path.basename(fp))
+                zf.write(fp, arcname=os.path.basename(fp), compress_type=zipfile.ZIP_DEFLATED)
         for vp in mp4_files:
-            zf.write(vp, arcname=os.path.join("interactive_5_videos", os.path.basename(vp)))
+            zf.write(vp, arcname=os.path.join("interactive_5_videos", os.path.basename(vp)), compress_type=zipfile.ZIP_STORED)
+    with zipfile.ZipFile(z_tmp, "r") as zv:
+        bad = zv.testzip()
+        if bad is not None:
+            raise RuntimeError(f"ZIP CRC32 integrity check failed on member: {bad}")
+    os.replace(z_tmp, zip_all_out)
 
     print("\n" + "=" * 78)
     print(f" Interactive Benchmark vs. Anchor-Forcing Baseline ({len(mp4_files)} videos)")

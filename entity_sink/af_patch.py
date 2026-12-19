@@ -175,8 +175,15 @@ def _make_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, rope_apply_f
                 "is_recompute": is_recompute,
             }
 
-        # --- Query 3D-RoPE (Anchor-Forcing Tri-Region: Q ends at frame 20) ---
-        rope_start_f = min(bank.cfg.rope_max_frames - gen_frame, current_start_frame)
+        # --- Fixed-Layout Tri-Region 3D-RoPE (v2 spec Section 4.6) ---
+        # K_sink: [0, 2], K_entity^act: [3, 5], K_local: [6, 6+L_roll-1]=[6, 14], Q: [12, 14]
+        if sink_tokens > 0 and current_start_frame >= self_sa.sink_size:
+            local_base_frame = self_sa.sink_size + 3  # 6 (strictly after entity slots [3, 5])
+            l_roll_frames = max(gen_frame, (local_end_index - sink_tokens) // frame_seqlen)
+            rope_start_f = min(bank.cfg.rope_max_frames - gen_frame, local_base_frame + l_roll_frames - gen_frame)
+        else:
+            local_base_frame = 0
+            rope_start_f = min(bank.cfg.rope_max_frames - gen_frame, current_start_frame)
         roped_query = causal_rope_fn(q, grid_sizes, freqs, start_frame=rope_start_f).type_as(v)
 
         if sink_tokens <= 0:
@@ -244,7 +251,7 @@ def _make_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, rope_apply_f
                     end_frame_exclusive=rope_start_f + gen_frame,
                     frame_seqlen=frame_seqlen,
                     device=k.device,
-                    min_temporal_frame=self_sa.sink_size,
+                    min_temporal_frame=local_base_frame,
                 )
                 k_loc = apply_ragged_3d_rope(k_loc_raw, t_loc, s_loc, freqs, grid_w=bank.cfg.grid_w).type_as(v)
                 parts_k.append(k_loc)
@@ -431,7 +438,7 @@ class EntitySinkRunner:
                 )
                 if self.bank.probe_active:
                     self.bank.probe_active = False
-                    self.bank.finalize_block_probe(current_num_frames)
+                    self.bank.finalize_block_probe(current_num_frames, block_start_frame=current_start_frame)
 
                 if step_idx < len(p.denoising_step_list) - 1:
                     next_timestep = p.denoising_step_list[step_idx + 1]
@@ -461,6 +468,9 @@ class EntitySinkRunner:
             self.bank.clear_pending_captures()
 
             current_start_frame += current_num_frames
+            # Intra-segment activation: promote any candidate whose f* has left K_local
+            local_span = max(1, self.cfg.local_attn_size - self.cfg.sink_frames)
+            self.bank.maybe_activate_intra_segment(max(0, current_start_frame - local_span))
 
         if low_memory:
             # Release KV/cross-attn caches first so VAE decode fits easily inside 15 GB T4 VRAM

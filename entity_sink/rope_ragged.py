@@ -87,3 +87,131 @@ def make_trimmed_local_rope_indices(
     t_idx = (lin // frame_seqlen).clamp(min=min_temporal_frame)
     s_idx = lin % frame_seqlen
     return t_idx, s_idx
+
+
+def compute_spatial_box(
+    spatial_idx: torch.Tensor,
+    grid_h: int = 30,
+    grid_w: int = 52,
+) -> tuple[int, int, int, int]:
+    """Compute tight `(y1, x1, y2, x2)` patch-grid bounding box (inclusive) for `spatial_idx`."""
+    if spatial_idx.numel() == 0:
+        return (0, 0, grid_h - 1, grid_w - 1)
+    s = spatial_idx.long()
+    h = (s // grid_w).clamp(0, grid_h - 1)
+    w = (s % grid_w).clamp(0, grid_w - 1)
+    return (
+        int(h.min().item()),
+        int(w.min().item()),
+        int(h.max().item()),
+        int(w.max().item()),
+    )
+
+
+def remap_spatial_indices(
+    spatial_idx: torch.Tensor,
+    src_box: tuple[int, int, int, int],
+    tgt_box: tuple[int, int, int, int],
+    grid_h: int = 30,
+    grid_w: int = 52,
+    mirror_x: bool = False,
+) -> torch.Tensor:
+    """Linearly remap 2D patch coordinates from `src_box` to `tgt_box` (with optional horizontal flip).
+
+    Both `src_box` and `tgt_box` are `(y1, x1, y2, x2)` inclusive patch coordinates on `[0..grid_h-1] x [0..grid_w-1]`.
+    """
+    if spatial_idx.numel() == 0:
+        return spatial_idx.long()
+
+    sy1, sx1, sy2, sx2 = src_box
+    ty1, tx1, ty2, tx2 = tgt_box
+
+    ty1 = max(0, min(grid_h - 1, int(ty1)))
+    ty2 = max(ty1, min(grid_h - 1, int(ty2)))
+    tx1 = max(0, min(grid_w - 1, int(tx1)))
+    tx2 = max(tx1, min(grid_w - 1, int(tx2)))
+
+    s = spatial_idx.long()
+    h = (s // grid_w).clamp(0, grid_h - 1).float()
+    w = (s % grid_w).clamp(0, grid_w - 1).float()
+
+    if mirror_x:
+        w = float(sx1 + sx2) - w
+
+    src_h_span = float(max(1, sy2 - sy1))
+    src_w_span = float(max(1, sx2 - sx1))
+    h_norm = ((h - float(sy1)) / src_h_span).clamp(0.0, 1.0)
+    w_norm = ((w - float(sx1)) / src_w_span).clamp(0.0, 1.0)
+
+    h_new = torch.round(float(ty1) + h_norm * float(ty2 - ty1)).long().clamp(0, grid_h - 1)
+    w_new = torch.round(float(tx1) + w_norm * float(tx2 - tx1)).long().clamp(0, grid_w - 1)
+    return h_new * grid_w + w_new
+
+
+def build_region_gated_attn_mask(
+    gen_frame: int,
+    n_sink: int,
+    n_ent: int,
+    n_local: int,
+    ent_slices: list[tuple[int, int, tuple[int, int, int, int] | None]],
+    grid_h: int = 30,
+    grid_w: int = 52,
+    dilate: int = 2,
+    mask_background_from_entities: bool = True,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Build boolean SDPA mask `[1, 1, gen_frame * grid_h * grid_w, n_sink + n_ent + n_local]`.
+
+    In PyTorch `scaled_dot_product_attention`, `True` means attend and `False` means mask out.
+    - All queries attend to `K_sink` and `K_local` (`True`).
+    - For each entity slice `(s0, s1, box)`:
+      - If `box is None`: all queries may attend to `[n_sink + s0 : n_sink + s1]`.
+      - If `box` is `(y1, x1, y2, x2)`: queries inside the dilated box attend to this entity's keys;
+        queries outside are masked (`False`) when `mask_background_from_entities` is True or when
+        they fall inside another entity's box.
+    - Overlapping dilated boxes naturally allow queries in the overlap to attend to both entities.
+    """
+    fs = grid_h * grid_w
+    l_q = gen_frame * fs
+    l_k = n_sink + n_ent + n_local
+    mask = torch.ones((1, 1, l_q, l_k), dtype=torch.bool, device=device)
+    if n_ent <= 0 or not ent_slices:
+        return mask
+
+    # Precompute 2D grid coordinates for 1 frame: [fs]
+    lin = torch.arange(fs, device=device, dtype=torch.long)
+    qh = lin // grid_w
+    qw = lin % grid_w
+
+    # Track union of all boxed entity regions (for background masking)
+    any_box = any(box is not None for _, _, box in ent_slices)
+    if not any_box:
+        return mask
+
+    # Initially block entity columns for queries, then selectively open per entity
+    ent_block_frame = torch.zeros((fs, n_ent), dtype=torch.bool, device=device)
+    in_any_entity_box = torch.zeros((fs,), dtype=torch.bool, device=device)
+
+    for s0, s1, box in ent_slices:
+        if s1 <= s0:
+            continue
+        if box is None:
+            ent_block_frame[:, s0:s1] = True
+            continue
+        y1, x1, y2, x2 = box
+        dy1 = max(0, int(y1) - dilate)
+        dx1 = max(0, int(x1) - dilate)
+        dy2 = min(grid_h - 1, int(y2) + dilate)
+        dx2 = min(grid_w - 1, int(x2) + dilate)
+        inside = (qh >= dy1) & (qh <= dy2) & (qw >= dx1) & (qw <= dx2)
+        in_any_entity_box |= inside
+        ent_block_frame[inside, s0:s1] = True
+
+    if not mask_background_from_entities:
+        bg = ~in_any_entity_box
+        ent_block_frame[bg, :] = True
+
+    # Repeat across gen_frame frames in the block
+    ent_block_full = ent_block_frame.unsqueeze(0).expand(gen_frame, fs, n_ent).reshape(l_q, n_ent)
+    mask[0, 0, :, n_sink : n_sink + n_ent] = ent_block_full
+    return mask

@@ -17,15 +17,18 @@ class EntitySinkConfig:
     local_attn_size: int = 12
     rope_max_frames: int = 21     # Wan2.1 native temporal RoPE span [0..20]
 
-    # Dual iso-budget ceilings (Paper 2 v2.1 Section 3.1)
-    b_ent: int = 1560             # Max active entity bank tokens (carved out of K_mid)
-    b_dorm: int = 4680            # Max dormant entity tokens (off-attention buffer)
+    # Dual iso-attention-budget ceilings (v2 spec Section 4.1)
+    b_ent: int = 1560             # Max active entity bank tokens (masked out of K_local)
+    b_dorm: int = 2400            # Max dormant entity tokens (= k_max_dormant * m_max = 4 * 600)
     k_max_dormant: int = 4        # Max simultaneous dormant entities
 
-    # Bounded quota allocation (Section 3.5)
+    # Bounded quota allocation & adaptive foreground mask (Sections 4.4 & 4.5)
     m_min: int = 150
     m_max: int = 600
     m_default: int = 300
+    kappa_mask: float = 1.0       # Adaptive mask threshold: S > mu_S + kappa_mask * sigma_S
+    enable_intra_segment_activation: bool = True  # Promote candidate once f* leaves K_local
+    track_p0_entities: bool = True                # Also track P_0 spans (s_max = 0) beyond frames 0..2
 
     # Birth & persistence thresholds (Section 3.2 & 3.5)
     tau_birth: float = 0.35
@@ -48,6 +51,23 @@ class EntitySinkConfig:
     enable_shot_presence_filter: bool = True
     device_offload_dormant: bool = False  # Optional CPU offload for dormant tensors
 
+    # Controlled ablation & Layer-1 Spatial-Aware Entity Sink switches
+    empty_bank_control: bool = False      # True => suppress entity K/V injection (empty-bank causal control)
+    dedup_by_full_name: bool = False      # True => distinguish same-head instances (e.g. "woman in red" vs "woman in blue")
+    max_views_per_entity: int = 1         # >1 => store multi-view keyframes per entity within B_ent
+    view_diversity_cos_thresh: float = 0.85  # Add a new view when cosine sim to stored views is below this threshold
+    enable_spatial_rope_remap: bool = False  # True => remap saved (h,w) from B_src -> B_tgt before 3D-RoPE
+    enable_region_gated_mask: bool = False   # True => SDPA region mask isolating co-occurring entity keys
+    region_mask_dilate: int = 2              # Latent patch dilation around each target box for smooth blending
+    mask_background_from_entities: bool = True  # Block background queries from attending to character keys
+    entity_inject_from_step: int = 0         # Timestep-scheduled injection (e.g., 2 => skip t=1000,750; paint at t=500,250)
+    entity_inject_clean_pass: bool = True    # Keep entity KV active during t=0 clean context pass
+    enable_adaptive_switch: bool = False     # True => 2-mode switch (CONTINUOUS vs CAMERA_CUT local KV flush)
+    force_camera_cut_on_switch: bool = False # True => always flush K_local at every prompt switch (when adaptive switch is on)
+    camera_cut_sim_thresh: float = 0.70      # Trigger CAMERA_CUT when cos(prev_prompt_emb, cur_prompt_emb) < thresh
+    camera_cut_on_disjoint_cast: bool = True # Trigger CAMERA_CUT when active entity sets have zero overlap
+    flush_sink_on_camera_cut: bool = False   # Optional: also flush K_sink on hard camera/scene cuts
+
     # Extra tracking
     boilerplate_nouns: Tuple[str, ...] = field(default=(
         "air", "moment", "background", "foreground", "frame", "scene", "atmosphere",
@@ -65,3 +85,28 @@ class EntitySinkConfig:
             raise ValueError("grid_h * grid_w must equal frame_seqlen")
         if self.b_ent > self.c_max - self.sink_frames * self.frame_seqlen:
             raise ValueError("b_ent exceeds rolling cache capacity")
+        if self.max_views_per_entity < 1:
+            raise ValueError(f"max_views_per_entity must be >= 1, got {self.max_views_per_entity}")
+        if self.entity_inject_from_step < 0:
+            raise ValueError(f"entity_inject_from_step must be >= 0, got {self.entity_inject_from_step}")
+        if self.region_mask_dilate < 0:
+            raise ValueError(f"region_mask_dilate must be >= 0, got {self.region_mask_dilate}")
+        if not (-1.0 <= self.camera_cut_sim_thresh <= 1.0):
+            raise ValueError(f"camera_cut_sim_thresh must be in [-1, 1], got {self.camera_cut_sim_thresh}")
+
+    @classmethod
+    def spatial_default(cls, **overrides) -> "EntitySinkConfig":
+        """Preset enabling all Layer-1 training-free spatial-aware KV mechanisms."""
+        defaults = dict(
+            dedup_by_full_name=True,
+            max_views_per_entity=2,
+            enable_spatial_rope_remap=True,
+            enable_region_gated_mask=True,
+            region_mask_dilate=2,
+            mask_background_from_entities=True,
+            entity_inject_from_step=2,
+            entity_inject_clean_pass=True,
+            enable_adaptive_switch=True,
+        )
+        defaults.update(overrides)
+        return cls(**defaults)

@@ -48,12 +48,35 @@ _MENTAL_OR_OFFSCREEN_PATTERNS = (
 )
 
 
+_MASC_HEADS = {
+    "man", "boy", "king", "prince", "wizard", "knight", "father", "dad", "son",
+    "brother", "grandfather", "grandpa", "uncle", "husband", "gentleman", "guy",
+    "actor", "waiter", "policeman", "fireman", "lord", "duke", "monk",
+}
+_FEM_HEADS = {
+    "woman", "girl", "queen", "princess", "witch", "mother", "mom", "daughter",
+    "sister", "grandmother", "grandma", "aunt", "wife", "lady", "actress",
+    "waitress", "ballerina", "bride", "nun", "duchess", "female",
+}
+
+
+def infer_gender_hint(head: str) -> str:
+    h = head.lower().strip()
+    if h in _MASC_HEADS:
+        return "masc"
+    if h in _FEM_HEADS:
+        return "fem"
+    return "unk"
+
+
 @dataclass
 class NounSpan:
     text: str
     head: str
     start_char: int
     end_char: int
+    number: str = "Sing"       # "Sing" | "Plur"
+    gender_hint: str = "unk"   # "masc" | "fem" | "unk"
 
 
 def clean_prompt(text: str) -> str:
@@ -100,7 +123,16 @@ def extract_noun_chunks(
             end_char = toks[-1].idx + len(toks[-1].text)
             phrase = cleaned_text[start_char:end_char].strip()
             if phrase and len(phrase) >= 2:
-                spans.append(NounSpan(text=phrase, head=head_lower, start_char=start_char, end_char=end_char))
+                num_vals = chunk.root.morph.get("Number")
+                num_str = num_vals[0] if num_vals else ("Plur" if chunk.root.tag_ in ("NNS", "NNPS") else "Sing")
+                spans.append(NounSpan(
+                    text=phrase,
+                    head=head_lower,
+                    start_char=start_char,
+                    end_char=end_char,
+                    number=num_str,
+                    gender_hint=infer_gender_hint(head_lower),
+                ))
         if spans:
             return _deduplicate_spans(spans)
 
@@ -142,11 +174,15 @@ def extract_noun_chunks(
                 if head_low not in boilerplate and kept[-1].group(0).lower() not in boilerplate:
                     sc = kept[0].start()
                     ec = kept[-1].end()
+                    raw_head = kept[-1].group(0).lower()
+                    num_str = "Plur" if (raw_head.endswith("s") and not raw_head.endswith("ss") and len(raw_head) > 3) else "Sing"
                     spans.append(NounSpan(
                         text=cleaned_text[sc:ec],
                         head=head_low,
                         start_char=sc,
                         end_char=ec,
+                        number=num_str,
+                        gender_hint=infer_gender_hint(head_low),
                     ))
                 i = j
                 continue
@@ -290,24 +326,19 @@ def detect_coreference_and_presence(
     enable_shot_filter: bool = True,
     w_coref: float = 0.85,
 ) -> Tuple[float, bool]:
-    """Return `(omega_coref, shot_presence_allowed)` for candidate entity in `prompt_text`."""
+    """Return `(omega_coref, shot_presence_allowed)` for a single entity (head match + shot filter)."""
     low_prompt = prompt_text.lower()
     head_low = entity_head.lower()
-    words = set(re.findall(r"[a-z]+", low_prompt))
 
     omega_coref = 0.0
     if enable_coref:
-        # Exact head or phrase match gives calibrated non-dominant boost if embeddings diverge slightly
         if re.search(rf"\b{re.escape(head_low)}s?\b", low_prompt):
             omega_coref = w_coref
-        elif prev_was_active and any(w in words for w in ("she", "her", "he", "him", "his")):
-            omega_coref = w_coref
-        elif any(trig in low_prompt for trig in _GROUP_COREF_TRIGGERS) or ("they" in words or "them" in words):
+        elif prev_was_active and any(trig in low_prompt for trig in _GROUP_COREF_TRIGGERS):
             omega_coref = w_coref
 
     shot_allowed = True
     if enable_shot_filter:
-        # Check whether the entity's mention is scoped inside an off-screen/mental clause
         for pat in _MENTAL_OR_OFFSCREEN_PATTERNS:
             for m in re.finditer(pat, low_prompt):
                 window = low_prompt[m.start():min(len(low_prompt), m.end() + 45)]
@@ -320,6 +351,89 @@ def detect_coreference_and_presence(
     return omega_coref, shot_allowed
 
 
+def resolve_entity_specific_coreference(
+    entities_info: Sequence[Dict[str, object]],
+    prompt_text: str,
+    enable_coref: bool = True,
+    enable_shot_filter: bool = True,
+    w_coref: float = 0.85,
+) -> Dict[int, Tuple[float, bool]]:
+    """Entity-specific calibrated coreference & shot-presence filter (v2 spec Section 4.5).
+
+    Rules:
+    - Head noun match -> `w_coref`.
+    - Singular pronouns (`he/him/his`, `she/her`, `it`) each resolve to AT MOST ONE
+      entity: the most recently active entity whose `number` and `gender_hint` match.
+    - Group triggers (`they/them/their`, `the couple`, `reunite`, ...) ONLY match
+      entities that were active in segment `P_{m-1}` (never waking dormant entities).
+    """
+    low_prompt = prompt_text.lower()
+    words = set(re.findall(r"[a-z]+", low_prompt))
+    has_masc_pron = any(w in words for w in ("he", "him", "his", "himself"))
+    has_fem_pron = any(w in words for w in ("she", "her", "hers", "herself"))
+    has_it_pron = any(w in words for w in ("it", "its", "itself"))
+    has_group_trig = any(trig in low_prompt for trig in _GROUP_COREF_TRIGGERS) or any(
+        w in words for w in ("they", "them", "their", "theirs", "themselves")
+    )
+
+    # Sort descending by recency (last_active_segment, prev_was_active, eid)
+    ordered = sorted(
+        entities_info,
+        key=lambda x: (int(x["last_active_segment"]), bool(x["prev_was_active"]), int(x["entity_id"])),
+        reverse=True,
+    )
+
+    # Assign each singular pronoun to at most ONE matching entity
+    pronoun_winners = set()
+    if enable_coref:
+        if has_masc_pron:
+            for e in ordered:
+                if e.get("number", "Sing") == "Sing" and e.get("gender_hint", "unk") in ("masc", "unk"):
+                    pronoun_winners.add(int(e["entity_id"]))
+                    break
+        if has_fem_pron:
+            for e in ordered:
+                if e.get("number", "Sing") == "Sing" and e.get("gender_hint", "unk") in ("fem", "unk"):
+                    pronoun_winners.add(int(e["entity_id"]))
+                    break
+        if has_it_pron:
+            for e in ordered:
+                if e.get("number", "Sing") == "Sing" and e.get("gender_hint", "unk") == "unk":
+                    pronoun_winners.add(int(e["entity_id"]))
+                    break
+
+    results: Dict[int, Tuple[float, bool]] = {}
+    for e in entities_info:
+        eid = int(e["entity_id"])
+        name = str(e["name"])
+        head = str(e["head"])
+        prev_active = bool(e["prev_was_active"])
+        head_low = head.lower()
+
+        omega = 0.0
+        if enable_coref:
+            if re.search(rf"\b{re.escape(head_low)}s?\b", low_prompt):
+                omega = w_coref
+            elif eid in pronoun_winners:
+                omega = w_coref
+            elif has_group_trig and prev_active:
+                omega = w_coref
+
+        shot_allowed = True
+        if enable_shot_filter:
+            for pat in _MENTAL_OR_OFFSCREEN_PATTERNS:
+                for m in re.finditer(pat, low_prompt):
+                    window = low_prompt[m.start():min(len(low_prompt), m.end() + 45)]
+                    if head_low in window or name.lower() in window:
+                        shot_allowed = False
+                        break
+                if not shot_allowed:
+                    break
+
+        results[eid] = (omega, shot_allowed)
+    return results
+
+
 def allocate_bounded_quotas(
     shot_entity_ids: Sequence[int],
     relevance_scores: Dict[int, float],
@@ -328,11 +442,11 @@ def allocate_bounded_quotas(
     m_min: int,
     m_max: int,
     eps: float = 1e-6,
+    entity_max_tokens: Optional[Dict[int, int]] = None,
 ) -> Tuple[Dict[int, int], List[int]]:
-    """Bounded iso-budget quota allocator strictly over shot-present entities (Section 3.5).
+    """Bounded iso-attention-budget quota allocator strictly over shot-present entities (Section 4.5).
 
-    Returns:
-        `(allocations, demoted_ids)` where `sum(allocations.values()) <= b_ent`.
+    Clamps each entity to `[m_min, min(m_max, m_e_mask)]` so unused budget returns to `K_local`.
     """
     if not shot_entity_ids or b_ent < m_min:
         return {}, list(shot_entity_ids)
@@ -351,11 +465,15 @@ def allocate_bounded_quotas(
     kept = ranked[:max_keep]
     demoted = ranked[max_keep:]
 
-    alloc: Dict[int, int] = {eid: m_min for eid in kept}
-    b_rem = b_ent - len(kept) * m_min
+    caps: Dict[int, int] = {
+        eid: min(m_max, int(entity_max_tokens[eid])) if (entity_max_tokens and eid in entity_max_tokens) else m_max
+        for eid in kept
+    }
+    alloc: Dict[int, int] = {eid: min(m_min, caps[eid]) for eid in kept}
+    b_rem = b_ent - sum(alloc.values())
 
-    # Distribute remaining budget proportionally with clamping and leftover redistribution
-    unclamped = list(kept)
+    # Distribute remaining budget proportionally with per-entity adaptive cap `min(m_max, m_e_mask)`
+    unclamped = [eid for eid in kept if alloc[eid] < caps[eid]]
     while b_rem > 0 and unclamped:
         rel_sum = sum(max(0.0, relevance_scores.get(eid, 0.0)) for eid in unclamped)
         if rel_sum <= eps:
@@ -365,13 +483,13 @@ def allocate_bounded_quotas(
             progressed = False
             next_unclamped = []
             for eid in unclamped:
-                headroom = m_max - alloc[eid]
+                headroom = caps[eid] - alloc[eid]
                 add = min(headroom, share_each)
                 if add > 0:
                     alloc[eid] += add
                     b_rem -= add
                     progressed = True
-                if alloc[eid] < m_max:
+                if alloc[eid] < caps[eid]:
                     next_unclamped.append(eid)
             unclamped = next_unclamped
             if not progressed:
@@ -381,23 +499,22 @@ def allocate_bounded_quotas(
         distributed = 0
         next_unclamped = []
         for eid in unclamped:
-            headroom = m_max - alloc[eid]
+            headroom = caps[eid] - alloc[eid]
             if headroom <= 0:
                 continue
             prop = int(b_rem * (max(0.0, relevance_scores.get(eid, 0.0)) / (rel_sum + eps)))
             add = min(headroom, prop)
             alloc[eid] += add
             distributed += add
-            if alloc[eid] < m_max:
+            if alloc[eid] < caps[eid]:
                 next_unclamped.append(eid)
 
         b_rem -= distributed
         if distributed == 0:
-            # Give residual single tokens in relevance order without exceeding m_max
             for eid in list(next_unclamped):
                 if b_rem <= 0:
                     break
-                if alloc[eid] < m_max:
+                if alloc[eid] < caps[eid]:
                     alloc[eid] += 1
                     b_rem -= 1
             break
