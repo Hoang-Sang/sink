@@ -220,9 +220,12 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
         actual_sink = min(sink_tokens, local_end_index) if (sink_tokens > 0 and local_end_index > 0) else 0
         n_sink_f = actual_sink // frame_seqlen
         planned_sink_used = n_sink_f * frame_seqlen
+        # Use explicit `bank.in_recache_pass` (NOT `is_recompute`!) to gate entity injection:
+        # LongLive commits `global_end_index = current_end` on step 0, so `is_recompute` is True
+        # on denoising steps 1..3 of every block after Block 0!
         ent_pack = (
             bank.get_active_entity_kv_with_layout(block_idx, device=k.device, dtype=v.dtype)
-            if (not is_recompute and current_start_frame >= self_sa.sink_size)
+            if (not bank.in_recache_pass and current_start_frame >= self_sa.sink_size)
             else None
         )
         has_active_ent = (
@@ -236,7 +239,7 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
         if use_native_abs:
             rope_start_f = min(max(0, max_freq_frames - gen_frame), current_start_frame)
             local_base_frame = 0 if current_start_frame < self_sa.sink_size else self_sa.sink_size
-        elif is_recompute:
+        elif bank.in_recache_pass:
             local_base_frame = self_sa.sink_size
             rope_start_f = max(0, (local_end_index // frame_seqlen) - gen_frame)
         elif sink_tokens > 0 and current_start_frame >= self_sa.sink_size:
@@ -325,7 +328,7 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
 
         k_cat = torch.cat(parts_k, dim=1)
         v_cat = torch.cat(parts_v, dim=1)
-        bank.record_active_attention_size(k_cat.shape[1])
+        bank.record_active_attention_size(k_cat.shape[1], num_entity_tokens=n_ent_used)
 
         use_region_mask = (
             bank.cfg.enable_region_gated_mask
@@ -477,9 +480,11 @@ class LongLiveEntitySinkRunner:
             dtype=noise.dtype,
         )
 
-        # Initialize LongLive KV cache & cross-attention cache
+        # Initialize LongLive KV cache & cross-attention cache (plus max_attention_size if stock hasn't run yet)
         pipe._initialize_kv_cache(batch_size=batch_size, dtype=noise.dtype, device=noise.device)
         pipe._initialize_crossattn_cache(batch_size=batch_size, dtype=noise.dtype, device=noise.device)
+        if hasattr(pipe, "_set_all_modules_max_attention_size") and hasattr(pipe, "local_attn_size"):
+            pipe._set_all_modules_max_attention_size(pipe.local_attn_size)
 
         segment_boundaries = [0] + list(switch_frame_indices) + [num_output_frames]
         current_start_frame = 0
@@ -529,7 +534,11 @@ class LongLiveEntitySinkRunner:
                 # keeping motion & prompt responsiveness alive on continuous transitions.
                 self.bank.probe_active = False
                 self.bank.capture_clean_pass = False
-                pipe._recache_after_switch(output, current_start_frame, cond_dict)
+                self.bank.in_recache_pass = True
+                try:
+                    pipe._recache_after_switch(output, current_start_frame, cond_dict)
+                finally:
+                    self.bank.in_recache_pass = False
 
             while current_start_frame < seg_end_frame and block_cursor < len(all_num_frames):
                 cur_num_frames = all_num_frames[block_cursor]

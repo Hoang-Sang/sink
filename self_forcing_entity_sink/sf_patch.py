@@ -264,7 +264,7 @@ def _make_sf_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
 
         k_cat = torch.cat(parts_k, dim=1)
         v_cat = torch.cat(parts_v, dim=1)
-        bank.record_active_attention_size(k_cat.shape[1])
+        bank.record_active_attention_size(k_cat.shape[1], num_entity_tokens=n_ent_used)
 
         use_region_mask = (
             bank.cfg.enable_region_gated_mask

@@ -113,6 +113,7 @@ class EntityBank:
 
         self.probe_active: bool = False
         self.capture_clean_pass: bool = False
+        self.in_recache_pass: bool = False
         self.current_chunk_is_p1_sink: bool = False
         self.current_step_idx: int = 0
         self.current_switch_mode: str = "continuous"
@@ -134,6 +135,10 @@ class EntityBank:
         self.telemetry: Dict[str, object] = {
             "max_active_kv_tokens": 0,
             "max_dormant_tokens": 0,
+            "probe_blocks_recorded": 0,
+            "clean_captures_recorded": 0,
+            "entity_inject_calls": 0,
+            "max_entity_tokens_injected": 0,
             "segments": [],
             "events": [],
         }
@@ -342,6 +347,7 @@ class EntityBank:
         if not self.probe_active or not self.candidates:
             return
         self._probe_maps[block_idx] = centered_attn[0].detach().float().cpu()
+        self.telemetry["probe_blocks_recorded"] = int(self.telemetry["probe_blocks_recorded"]) + 1
 
     def finalize_block_probe(self, num_frames: int, block_start_frame: int = 0) -> None:
         """Evaluate probe layers across the block using fixed top-M_min frame score & adaptive foreground mask."""
@@ -418,6 +424,7 @@ class EntityBank:
             cand.best_v[block_idx] = v_slice
             cand.best_spatial_idx = cand.pending_spatial_idx
             cand.best_global_frame = cand.pending_global_frame
+            self.telemetry["clean_captures_recorded"] = int(self.telemetry["clean_captures_recorded"]) + 1
             # If already promoted intra-segment, update or append diverse view on live bank copy
             if cand.promoted_entity_id is not None and cand.promoted_entity_id in self.entities:
                 rec = self.entities[cand.promoted_entity_id]
@@ -793,6 +800,10 @@ class EntityBank:
             return None
         return packed[0], packed[1], packed[2], packed[3]
 
-    def record_active_attention_size(self, num_tokens: int) -> None:
+    def record_active_attention_size(self, num_tokens: int, num_entity_tokens: int = 0) -> None:
         if num_tokens > int(self.telemetry["max_active_kv_tokens"]):
             self.telemetry["max_active_kv_tokens"] = int(num_tokens)
+        if num_entity_tokens > 0:
+            self.telemetry["entity_inject_calls"] = int(self.telemetry["entity_inject_calls"]) + 1
+            if num_entity_tokens > int(self.telemetry["max_entity_tokens_injected"]):
+                self.telemetry["max_entity_tokens_injected"] = int(num_entity_tokens)
