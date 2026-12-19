@@ -43,6 +43,7 @@ class EntitySinkConfig:
     probe_step_idx: int = 2       # Captures at t=500 in [1000, 750, 500, 250]
 
     # RoPE & Anchor-Forcing integration flags
+    rope_mode: str = "auto"             # "auto" (backbone-native) | "native_absolute" (LongLive) | "relativistic" (Infinity-RoPE)
     rope_slot_mode: str = "per_entity"  # "per_entity" (Mode B: slots 3..11) or "shared" (Mode A: slot 3)
     replace_prompt_cache: bool = True   # True => replace Anchor-Forcing's 4680-token prompt_cache with K_entity^act
     disable_recache_after_switch: bool = False
@@ -77,6 +78,8 @@ class EntitySinkConfig:
     ))
 
     def validate(self) -> None:
+        if self.rope_mode not in ("auto", "native_absolute", "relativistic"):
+            raise ValueError(f"Invalid rope_mode: {self.rope_mode}")
         if self.rope_slot_mode not in ("per_entity", "shared"):
             raise ValueError(f"Invalid rope_slot_mode: {self.rope_slot_mode}")
         if self.m_min <= 0 or self.m_max < self.m_min:

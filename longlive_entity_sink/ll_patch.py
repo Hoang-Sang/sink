@@ -211,9 +211,12 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
                 "is_recompute": is_recompute,
             }
 
-        # Check active entity injection BEFORE choosing temporal RoPE layout so that:
-        # 1) Recompute/recache passes and early/clean steps with 0 entity tokens use stock contiguous RoPE,
-        # 2) Active entity steps reserve [sink_size .. sink_size+2] for K_entity^act cleanly.
+        # Plug-and-play RoPE selection:
+        # - "auto" / "native_absolute" (LongLive default): Q and K_local stay at LongLive's exact native
+        #   absolute frame coordinates (`current_start_frame`), so empty-bank / early pose / clean-pass
+        #   steps match stock LongLive bit-for-bit (preserving full motion dynamics!), while active
+        #   K_entity^act sits in the 3 temporal slots right before K_local (`first_local - 3`).
+        # - "relativistic": fixed-span wrapped RoPE inside `[0..rope_max_frames-1]` (ablation mode).
         actual_sink = min(sink_tokens, local_end_index) if (sink_tokens > 0 and local_end_index > 0) else 0
         n_sink_f = actual_sink // frame_seqlen
         planned_sink_used = n_sink_f * frame_seqlen
@@ -227,8 +230,13 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
             and ent_pack[0].shape[1] > 0
             and self_sa.max_attention_size > planned_sink_used
         )
+        use_native_abs = bank.cfg.rope_mode in ("auto", "native_absolute")
+        max_freq_frames = int(freqs.shape[0])
 
-        if is_recompute:
+        if use_native_abs:
+            rope_start_f = min(max(0, max_freq_frames - gen_frame), current_start_frame)
+            local_base_frame = 0 if current_start_frame < self_sa.sink_size else self_sa.sink_size
+        elif is_recompute:
             local_base_frame = self_sa.sink_size
             rope_start_f = max(0, (local_end_index // frame_seqlen) - gen_frame)
         elif sink_tokens > 0 and current_start_frame >= self_sa.sink_size:
@@ -273,6 +281,15 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
                 t_ent = t_ent[:max_ent]
                 s_ent = s_ent[:max_ent]
             if k_ent_raw.shape[1] > 0:
+                if use_native_abs:
+                    # Place entity slots right behind the active K_local window in LongLive's absolute frame space
+                    planned_local_budget = max(0, self_sa.max_attention_size - used_tokens - k_ent_raw.shape[1])
+                    planned_take_local = min(planned_local_budget, max(0, local_end_index - sink_tokens))
+                    loc_frames_cov = (planned_take_local + frame_seqlen - 1) // frame_seqlen if planned_take_local > 0 else 0
+                    first_local_f = max(self_sa.sink_size, (rope_start_f + gen_frame) - loc_frames_cov)
+                    ent_base_f = max(self_sa.sink_size, first_local_f - 3)
+                    slot_off = (t_ent - bank.cfg.sink_frames).clamp(min=0)
+                    t_ent = (ent_base_f + slot_off).clamp(max=max_freq_frames - 1)
                 k_ent = apply_ragged_3d_rope(
                     k_ent_raw, t_ent, s_ent, freqs, grid_w=bank.cfg.grid_w
                 ).type_as(v)
