@@ -105,7 +105,7 @@ class EntitySinkConfig:
             region_mask_dilate=2,
             mask_background_from_entities=True,
             entity_inject_from_step=2,
-            entity_inject_clean_pass=True,
+            entity_inject_clean_pass=False,
             enable_adaptive_switch=True,
         )
         defaults.update(overrides)

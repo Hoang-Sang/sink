@@ -211,10 +211,28 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
                 "is_recompute": is_recompute,
             }
 
-        # Fixed-Layout Tri-Region 3D-RoPE (v2 spec Section 4.6):
-        # K_sink: [0, 2], K_entity^act: [3, 5], K_local: [6, 14], Q: [12, 14]
-        if sink_tokens > 0 and current_start_frame >= self_sa.sink_size:
-            local_base_frame = self_sa.sink_size + 3
+        # Check active entity injection BEFORE choosing temporal RoPE layout so that:
+        # 1) Recompute/recache passes and early/clean steps with 0 entity tokens use stock contiguous RoPE,
+        # 2) Active entity steps reserve [sink_size .. sink_size+2] for K_entity^act cleanly.
+        actual_sink = min(sink_tokens, local_end_index) if (sink_tokens > 0 and local_end_index > 0) else 0
+        n_sink_f = actual_sink // frame_seqlen
+        planned_sink_used = n_sink_f * frame_seqlen
+        ent_pack = (
+            bank.get_active_entity_kv_with_layout(block_idx, device=k.device, dtype=v.dtype)
+            if (not is_recompute and current_start_frame >= self_sa.sink_size)
+            else None
+        )
+        has_active_ent = (
+            ent_pack is not None
+            and ent_pack[0].shape[1] > 0
+            and self_sa.max_attention_size > planned_sink_used
+        )
+
+        if is_recompute:
+            local_base_frame = self_sa.sink_size
+            rope_start_f = max(0, (local_end_index // frame_seqlen) - gen_frame)
+        elif sink_tokens > 0 and current_start_frame >= self_sa.sink_size:
+            local_base_frame = (self_sa.sink_size + 3) if has_active_ent else self_sa.sink_size
             l_roll_frames = max(gen_frame, (local_end_index - sink_tokens) // frame_seqlen)
             rope_start_f = min(bank.cfg.rope_max_frames - gen_frame, local_base_frame + l_roll_frames - gen_frame)
         else:
@@ -231,12 +249,11 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
         n_local_used = 0
         ent_slices_used: List[Tuple[int, int, Optional[Tuple[int, int, int, int]]]] = []
 
-        if sink_tokens > 0 and local_end_index > 0:
-            actual_sink = min(sink_tokens, local_end_index)
-            k_sink_raw = temp_k[:, :actual_sink]
-            v_sink = temp_v[:, :actual_sink]
+        if n_sink_f > 0:
+            k_sink_raw = temp_k[:, :planned_sink_used]
+            v_sink = temp_v[:, :planned_sink_used]
             t_sink, s_sink = make_contiguous_frame_rope_indices(
-                actual_sink // frame_seqlen, 0, frame_seqlen, k.device
+                n_sink_f, 0, frame_seqlen, k.device
             )
             k_sink = apply_ragged_3d_rope(
                 k_sink_raw[:, : t_sink.numel()], t_sink, s_sink, freqs, grid_w=bank.cfg.grid_w
@@ -247,8 +264,7 @@ def _make_ll_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
             n_sink_used = int(k_sink.shape[1])
             used_tokens += n_sink_used
 
-        ent_pack = bank.get_active_entity_kv_with_layout(block_idx, device=k.device, dtype=v.dtype)
-        if ent_pack is not None:
+        if has_active_ent:
             k_ent_raw, v_ent, t_ent, s_ent, raw_slices = ent_pack
             max_ent = max(0, self_sa.max_attention_size - used_tokens)
             if k_ent_raw.shape[1] > max_ent:
@@ -485,6 +501,18 @@ class LongLiveEntitySinkRunner:
                 blk_sink_frames = int(getattr(core_m.blocks[0].self_attn, "sink_size", self.cfg.sink_frames))
                 keep_toks = 0 if self.cfg.flush_sink_on_camera_cut else (blk_sink_frames * pipe.frame_seq_length)
                 flush_local_kv_cache(pipe.kv_cache1, keep_tokens=keep_toks)
+            elif (
+                seg_idx > 0
+                and (not self.cfg.disable_recache_after_switch)
+                and hasattr(pipe, "_recache_after_switch")
+                and int(pipe.kv_cache1[0]["local_end_index"].item())
+                >= min(pipe.local_attn_size, current_start_frame) * pipe.frame_seq_length
+            ):
+                # Refresh K_local under the new prompt (protecting K_sink) just like stock LongLive,
+                # keeping motion & prompt responsiveness alive on continuous transitions.
+                self.bank.probe_active = False
+                self.bank.capture_clean_pass = False
+                pipe._recache_after_switch(output, current_start_frame, cond_dict)
 
             while current_start_frame < seg_end_frame and block_cursor < len(all_num_frames):
                 cur_num_frames = all_num_frames[block_cursor]

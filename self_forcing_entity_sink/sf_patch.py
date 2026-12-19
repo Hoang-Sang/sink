@@ -168,13 +168,32 @@ def _make_sf_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
             kv_cache["k"][:, local_start_index:local_end_index] = k
             kv_cache["v"][:, local_start_index:local_end_index] = v
 
-        # Fixed-Layout 3D-RoPE (v2 spec Section 4.6): entity slots in [S, S+2], K_local in [S+3, ...]
-        local_base_frame = self_sa.sink_size + 3
-        if current_start_frame >= self_sa.sink_size:
+        # Check active entity injection BEFORE choosing temporal RoPE layout so that:
+        # 1) Block 0 (current_start_frame < sink_size) uses exact [0..gen_frame-1] with zero clamping,
+        # 2) Steps with 0 injected entity tokens (Seg 0, early pose steps, clean pass, empty-bank control)
+        #    use stock contiguous RoPE with zero dead temporal gap, preserving natural motion dynamics,
+        # 3) Steps with active entities reserve [sink_size .. sink_size+2] for K_entity^act cleanly.
+        ent_pack = (
+            bank.get_active_entity_kv_with_layout(block_idx, device=k.device, dtype=v.dtype)
+            if current_start_frame >= self_sa.sink_size
+            else None
+        )
+        actual_sink_tokens = min(sink_tokens, local_end_index) if (sink_tokens > 0 and local_end_index > 0) else 0
+        n_sink_f = actual_sink_tokens // frame_seqlen
+        planned_sink_used = n_sink_f * frame_seqlen
+        has_active_ent = (
+            ent_pack is not None
+            and ent_pack[0].shape[1] > 0
+            and self_sa.max_attention_size > planned_sink_used
+        )
+
+        if current_start_frame < self_sa.sink_size:
+            local_base_frame = 0
+            rope_start_f = min(bank.cfg.rope_max_frames - gen_frame, current_start_frame)
+        else:
+            local_base_frame = (self_sa.sink_size + 3) if has_active_ent else self_sa.sink_size
             l_roll_frames = max(gen_frame, (local_end_index - sink_tokens) // frame_seqlen)
             rope_start_f = min(bank.cfg.rope_max_frames - gen_frame, local_base_frame + l_roll_frames - gen_frame)
-        else:
-            rope_start_f = min(bank.cfg.rope_max_frames - gen_frame, current_start_frame)
         roped_query = causal_rope_fn(q, grid_sizes, freqs, start_frame=rope_start_f).type_as(v)
 
         # Assemble strictly iso-budget [K_sink (if sink_size>0); K_entity^act; K_local] <= max_attention_size
@@ -186,23 +205,19 @@ def _make_sf_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
         n_local_used = 0
         ent_slices_used: List[Tuple[int, int, Optional[Tuple[int, int, int, int]]]] = []
 
-        if sink_tokens > 0 and local_end_index > 0:
-            actual_sink = min(sink_tokens, local_end_index)
-            n_sink_f = actual_sink // frame_seqlen
-            if n_sink_f > 0:
-                k_sink_raw = kv_cache["k"][:, : n_sink_f * frame_seqlen]
-                v_sink = kv_cache["v"][:, : n_sink_f * frame_seqlen]
-                t_sink, s_sink = make_contiguous_frame_rope_indices(n_sink_f, 0, frame_seqlen, k.device)
-                k_sink = apply_ragged_3d_rope(
-                    k_sink_raw, t_sink, s_sink, freqs, grid_w=bank.cfg.grid_w
-                ).type_as(v)
-                parts_k.append(k_sink)
-                parts_v.append(v_sink)
-                n_sink_used = int(k_sink.shape[1])
-                used_tokens += n_sink_used
+        if n_sink_f > 0:
+            k_sink_raw = kv_cache["k"][:, : n_sink_f * frame_seqlen]
+            v_sink = kv_cache["v"][:, : n_sink_f * frame_seqlen]
+            t_sink, s_sink = make_contiguous_frame_rope_indices(n_sink_f, 0, frame_seqlen, k.device)
+            k_sink = apply_ragged_3d_rope(
+                k_sink_raw, t_sink, s_sink, freqs, grid_w=bank.cfg.grid_w
+            ).type_as(v)
+            parts_k.append(k_sink)
+            parts_v.append(v_sink)
+            n_sink_used = int(k_sink.shape[1])
+            used_tokens += n_sink_used
 
-        ent_pack = bank.get_active_entity_kv_with_layout(block_idx, device=k.device, dtype=v.dtype)
-        if ent_pack is not None:
+        if has_active_ent:
             k_ent_raw, v_ent, t_ent, s_ent, raw_slices = ent_pack
             # If sink_size == 0, shift entity temporal slots down to start at 0..2
             if self_sa.sink_size == 0:
