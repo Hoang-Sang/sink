@@ -30,9 +30,12 @@ _PRONOUN_COREREF_TRIGGERS = {
     "he", "him", "his", "himself",
     "they", "them", "their", "theirs", "themselves",
 }
-_GROUP_COREF_TRIGGERS = (
-    "the couple", "the pair", "both of them", "all three", "together",
-    "everyone", "each other", "reunite", "reunites", "reunited",
+_DORMANT_REENTRY_GROUP_TRIGGERS = (
+    "the couple", "the pair", "both of them", "all three",
+    "reunite", "reunites", "reunited",
+)
+_GROUP_COREF_TRIGGERS = _DORMANT_REENTRY_GROUP_TRIGGERS + (
+    "together", "everyone", "each other",
 )
 _MENTAL_OR_OFFSCREEN_PATTERNS = (
     r"\bthinking about\b",
@@ -364,15 +367,21 @@ def resolve_entity_specific_coreference(
     - Head noun match -> `w_coref`.
     - Singular pronouns (`he/him/his`, `she/her`, `it`) each resolve to AT MOST ONE
       entity: the most recently active entity whose `number` and `gender_hint` match.
-    - Group triggers (`they/them/their`, `the couple`, `reunite`, ...) ONLY match
-      entities that were active in segment `P_{m-1}` (never waking dormant entities).
+    - Plural pronouns (`they/them/their`) match entities active in segment `P_{m-1}`.
+    - Explicit group/reunion triggers (`the couple`, `the pair`, `both of them`,
+      `reunite`, `together`, ...) match `prev_active` entities AND reactivate the
+      most recent dormant entities when fewer than 2 entities were `prev_active`.
+    - Shared-head disambiguation: when multiple entities share a head noun (e.g.
+      `woman in red` vs `woman in blue`) and the prompt matches one entity's
+      distinctive modifiers, only the matching entity receives `w_coref`.
     """
     low_prompt = prompt_text.lower()
     words = set(re.findall(r"[a-z]+", low_prompt))
     has_masc_pron = any(w in words for w in ("he", "him", "his", "himself"))
     has_fem_pron = any(w in words for w in ("she", "her", "hers", "herself"))
     has_it_pron = any(w in words for w in ("it", "its", "itself"))
-    has_group_trig = any(trig in low_prompt for trig in _GROUP_COREF_TRIGGERS) or any(
+    has_reentry_group_trig = any(trig in low_prompt for trig in _DORMANT_REENTRY_GROUP_TRIGGERS)
+    has_prev_group_trig = any(trig in low_prompt for trig in _GROUP_COREF_TRIGGERS) or any(
         w in words for w in ("they", "them", "their", "theirs", "themselves")
     )
 
@@ -402,6 +411,70 @@ def resolve_entity_specific_coreference(
                     pronoun_winners.add(int(e["entity_id"]))
                     break
 
+    # Precompute explicitly head-matched entities and shared-head modifier disambiguation
+    _mod_ignore = _DETERMINERS | {"in", "with", "of", "on", "at", "by", "wearing", "holding", "and", "or", "a", "an"}
+    head_groups: Dict[str, List[Tuple[int, set]]] = {}
+    for e in entities_info:
+        eid = int(e["entity_id"])
+        hl = str(e["head"]).lower()
+        name_words = set(re.findall(r"[a-z]+", str(e["name"]).lower()))
+        mods = {w for w in name_words if w != hl and w not in _mod_ignore}
+        head_groups.setdefault(hl, []).append((eid, mods))
+
+    # For any head noun mentioned in the prompt, if at least one entity in its group
+    # has non-empty modifiers that ALL appear in `words`, restrict head matches to those
+    # and mark the non-matching same-head siblings as excluded (`excluded_siblings`).
+    specific_head_winners: Dict[str, set] = {}
+    excluded_siblings: set = set()
+    explicitly_named_eids: set = set()
+    for hl, members in head_groups.items():
+        if re.search(rf"\b{re.escape(hl)}s?\b", low_prompt):
+            if len(members) > 1:
+                matched_ids = {eid for eid, mods in members if mods and mods.issubset(words)}
+                if matched_ids:
+                    specific_head_winners[hl] = matched_ids
+                    explicitly_named_eids.update(matched_ids)
+                    for eid, _ in members:
+                        if eid not in matched_ids:
+                            excluded_siblings.add(eid)
+                    continue
+            for eid, _ in members:
+                explicitly_named_eids.add(eid)
+
+    # Explicit cast-reentry triggers ("the couple", "the pair", "both of them", "reunite", ...)
+    # wake dormant entities (excluding already explicitly-named individuals like "the child" in
+    # "The child joins the couple"). Broad contextual phrases ("together", "they", ...) stay
+    # strictly scoped to `prev_active` so they cannot wake unrelated dormant characters.
+    group_reentry_winners = set()
+    if enable_coref and has_reentry_group_trig:
+        prev_active_eids = [int(e["entity_id"]) for e in ordered if bool(e["prev_was_active"])]
+        unnamed_prev = [eid for eid in prev_active_eids if eid not in explicitly_named_eids]
+        need_pair = any(k in low_prompt for k in ("couple", "pair", "both"))
+        need_trio = "all three" in low_prompt
+        if need_pair:
+            target_group_size = 2
+        elif need_trio:
+            target_group_size = 3
+        else:
+            target_group_size = len(ordered)
+        is_bounded_group = need_pair or need_trio
+        if is_bounded_group:
+            # Cap previously active unnamed members to target_group_size as well
+            group_reentry_winners.update(unnamed_prev[:target_group_size])
+        else:
+            group_reentry_winners.update(prev_active_eids)
+        if len(unnamed_prev) < target_group_size:
+            added_dormant = 0
+            needed_dormant = target_group_size - len(unnamed_prev)
+            for e in ordered:
+                eid = int(e["entity_id"])
+                if eid in group_reentry_winners or eid in explicitly_named_eids or eid in excluded_siblings:
+                    continue
+                group_reentry_winners.add(eid)
+                added_dormant += 1
+                if is_bounded_group and added_dormant >= needed_dormant:
+                    break
+
     results: Dict[int, Tuple[float, bool]] = {}
     for e in entities_info:
         eid = int(e["entity_id"])
@@ -411,15 +484,21 @@ def resolve_entity_specific_coreference(
         head_low = head.lower()
 
         omega = 0.0
-        if enable_coref:
+        if enable_coref and eid not in excluded_siblings:
             if re.search(rf"\b{re.escape(head_low)}s?\b", low_prompt):
-                omega = w_coref
+                if head_low in specific_head_winners:
+                    if eid in specific_head_winners[head_low]:
+                        omega = w_coref
+                else:
+                    omega = w_coref
             elif eid in pronoun_winners:
                 omega = w_coref
-            elif has_group_trig and prev_active:
+            elif eid in group_reentry_winners:
+                omega = w_coref
+            elif has_prev_group_trig and not has_reentry_group_trig and prev_active:
                 omega = w_coref
 
-        shot_allowed = True
+        shot_allowed = eid not in excluded_siblings
         if enable_shot_filter:
             for pat in _MENTAL_OR_OFFSCREEN_PATTERNS:
                 for m in re.finditer(pat, low_prompt):

@@ -22,10 +22,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-_REPO_CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for _es_cand in (_REPO_CODE, os.path.join(_REPO_CODE, "anchor_forcing_entity_sink")):
-    if os.path.isdir(os.path.join(_es_cand, "entity_sink")) and _es_cand not in sys.path:
-        sys.path.insert(0, _es_cand)
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_PARENT = os.path.dirname(_HERE)
+for _p in (_HERE, _PARENT):
+    if os.path.isdir(os.path.join(_p, "entity_sink")) and _p not in sys.path:
+        sys.path.insert(0, _p)
         break
 
 from entity_sink.config import EntitySinkConfig

@@ -174,9 +174,14 @@ class EntityBank:
                 return val
         return None
 
-    def apply_shot_plan_layout(self, shot_plan: Optional[Dict[str, Any]]) -> None:
+    def apply_shot_plan_layout(
+        self,
+        shot_plan: Optional[Dict[str, Any]],
+        segment_idx: Optional[int] = None,
+    ) -> None:
         """Apply optional per-segment target boxes, horizontal mirroring, and explicit active/dormant overrides."""
         self.current_shot_plan = shot_plan
+        eff_seg = self.current_segment_idx if segment_idx is None else segment_idx
         for rec in self.entities.values():
             rec.target_box = None
             rec.mirror_x = False
@@ -195,16 +200,88 @@ class EntityBank:
                 matched = any(k == str(eid) or k == nl or k == hl or k in nl for k in want_keys)
                 if matched:
                     forced_active.append(eid)
-                    rec.status = "active"
-                    rec.quota = max(rec.quota, min(self.cfg.m_default, rec.stored_tokens))
                 else:
                     rec.status = "dormant"
                     rec.quota = 0
                     if eid not in self.dormant_ids:
                         self.dormant_ids.append(eid)
-            self.active_ids = forced_active
+            # Enforce strict iso-budget ceiling sum(quota) <= b_ent on forced overrides
+            if forced_active:
+                rel_scores = {eid: 1.0 for eid in forced_active}
+                last_seg_map = {eid: self.entities[eid].last_active_segment for eid in forced_active}
+                max_tok_map = {eid: self.entities[eid].stored_tokens for eid in forced_active}
+                alloc, overflow_demoted = allocate_bounded_quotas(
+                    forced_active,
+                    rel_scores,
+                    last_seg_map,
+                    b_ent=self.cfg.b_ent,
+                    m_min=self.cfg.m_min,
+                    m_max=self.cfg.m_max,
+                    entity_max_tokens=max_tok_map,
+                )
+                self.active_ids = list(alloc.keys())
+                for eid in self.active_ids:
+                    self.entities[eid].status = "active"
+                    self.entities[eid].quota = min(alloc[eid], self.entities[eid].stored_tokens)
+                    self.entities[eid].last_active_segment = eff_seg
+                    if eid in self.dormant_ids:
+                        self.dormant_ids.remove(eid)
+                for eid in overflow_demoted:
+                    self.entities[eid].status = "dormant"
+                    self.entities[eid].quota = 0
+                    if eid not in self.dormant_ids:
+                        self.dormant_ids.append(eid)
+            else:
+                self.active_ids = []
+            self._enforce_dormant_budget(eff_seg)
 
-        ent_specs = shot_plan.get("entities")
+        self._apply_shot_plan_boxes_to_active()
+
+    def _matches_shot_plan_active(self, rec: EntityRecord) -> bool:
+        """Return True if `rec` is allowed to be active under `self.current_shot_plan`."""
+        if not self.current_shot_plan or "active" not in self.current_shot_plan or self.current_shot_plan["active"] is None:
+            return True
+        want_keys = [str(k).strip().lower() for k in self.current_shot_plan["active"]]
+        nl, hl = rec.name.lower(), rec.head.lower()
+        return any(k == str(rec.entity_id) or k == nl or k == hl or k in nl for k in want_keys)
+
+    def _enforce_dormant_budget(self, segment_idx: int) -> int:
+        """Deterministic LRU eviction enforcing `k_max_dormant` and `b_dorm` (including `b_dorm == 0`)."""
+        all_dorm = [
+            eid for eid, rec in self.entities.items()
+            if rec.status == "dormant" and eid not in self.active_ids
+        ]
+        all_dorm.sort(key=lambda eid: (self.entities[eid].last_active_segment, eid), reverse=True)
+        kept_dorm: List[int] = []
+        dorm_tok_total = 0
+        for eid in all_dorm:
+            rec = self.entities[eid]
+            if len(kept_dorm) < self.cfg.k_max_dormant and dorm_tok_total + rec.stored_tokens <= self.cfg.b_dorm:
+                kept_dorm.append(eid)
+                dorm_tok_total += rec.stored_tokens
+            else:
+                rec.status = "evicted"
+                rec.quota = 0
+                rec.k_blocks.clear()
+                rec.v_blocks.clear()
+                for vw in rec.views:
+                    vw.k_blocks.clear()
+                    vw.v_blocks.clear()
+                rec.views.clear()
+                self.telemetry["events"].append({
+                    "segment": segment_idx,
+                    "event": "lru_evicted",
+                    "entity_id": eid,
+                    "name": rec.name,
+                })
+        self.dormant_ids = kept_dorm
+        self.telemetry["max_dormant_tokens"] = max(int(self.telemetry["max_dormant_tokens"]), dorm_tok_total)
+        return dorm_tok_total
+
+    def _apply_shot_plan_boxes_to_active(self) -> None:
+        if not self.current_shot_plan:
+            return
+        ent_specs = self.current_shot_plan.get("entities")
         if isinstance(ent_specs, dict):
             for eid in self.active_ids:
                 rec = self.entities[eid]
@@ -273,14 +350,20 @@ class EntityBank:
         if segment_idx > 0:
             prev_embeds_cpu = self.prompt_history_embeds[-1][0] if self.prompt_history_embeds else None
             self._promote_candidates_from_prev_segment()
-            self._route_entities_for_prompt(segment_idx, cleaned, embeds_cpu)
-            self.apply_shot_plan_layout(shot_plan)
+            has_explicit_cast = bool(shot_plan and "active" in shot_plan and shot_plan["active"] is not None)
+            self._route_entities_for_prompt(segment_idx, cleaned, embeds_cpu, defer_eviction=has_explicit_cast)
+            self.apply_shot_plan_layout(shot_plan, segment_idx=segment_idx)
             self.current_switch_mode, prompt_cos_sim = self.classify_switch_mode(
                 prev_embeds_cpu, embeds_cpu, self.prev_active_ids, self.active_ids, shot_plan=shot_plan
             )
             if self.telemetry["segments"]:
-                self.telemetry["segments"][-1]["switch_mode"] = self.current_switch_mode
-                self.telemetry["segments"][-1]["prompt_cos_sim"] = prompt_cos_sim
+                seg_log = self.telemetry["segments"][-1]
+                seg_log["active_entities"] = [(eid, self.entities[eid].name, self.entities[eid].quota) for eid in self.active_ids]
+                seg_log["dormant_entities"] = [(eid, self.entities[eid].name) for eid in self.dormant_ids]
+                seg_log["active_entity_tokens"] = sum(self.entities[eid].quota for eid in self.active_ids)
+                seg_log["dormant_tokens"] = sum(self.entities[eid].stored_tokens for eid in self.dormant_ids)
+                seg_log["switch_mode"] = self.current_switch_mode
+                seg_log["prompt_cos_sim"] = prompt_cos_sim
         else:
             self.current_switch_mode = "continuous"
             self.apply_shot_plan_layout(shot_plan)
@@ -502,8 +585,14 @@ class EntityBank:
                 )
                 self.entities[eid] = rec
                 cand.promoted_entity_id = eid
-                if eid not in self.active_ids:
-                    self.active_ids.append(eid)
+                if self._matches_shot_plan_active(rec):
+                    if eid not in self.active_ids:
+                        self.active_ids.append(eid)
+                else:
+                    rec.status = "dormant"
+                    rec.quota = 0
+                    if eid not in self.dormant_ids:
+                        self.dormant_ids.append(eid)
                 promoted_any = True
                 self.telemetry["events"].append({
                     "segment": self.current_segment_idx,
@@ -531,6 +620,10 @@ class EntityBank:
                 self.entities[eid].quota = 0
                 if eid not in self.dormant_ids:
                     self.dormant_ids.append(eid)
+            # Apply current shot plan's target boxes & mirror flags to newly promoted entities
+            self._apply_shot_plan_boxes_to_active()
+        if promoted_any:
+            self._enforce_dormant_budget(self.current_segment_idx)
 
     def _promote_candidates_from_prev_segment(self) -> None:
         prev_seg = self.current_segment_idx
@@ -579,6 +672,7 @@ class EntityBank:
         segment_idx: int,
         cleaned_prompt: str,
         cur_embeds_valid: torch.Tensor,
+        defer_eviction: bool = False,
     ) -> None:
         rel_scores: Dict[int, float] = {}
         shot_ids: List[int] = []
@@ -638,7 +732,8 @@ class EntityBank:
             rec = self.entities[eid]
             rec.status = "active"
             rec.quota = min(alloc[eid], rec.stored_tokens)
-            rec.last_active_segment = segment_idx
+            if not defer_eviction:
+                rec.last_active_segment = segment_idx
 
         all_dorm = dormant_ids + overflow_demoted
         for eid in all_dorm:
@@ -646,28 +741,11 @@ class EntityBank:
             rec.status = "dormant"
             rec.quota = 0
 
-        # Deterministic LRU eviction on bounded dormant buffer
-        all_dorm.sort(key=lambda eid: (self.entities[eid].last_active_segment, eid), reverse=True)
-        kept_dorm: List[int] = []
-        dorm_tok_total = 0
-        for eid in all_dorm:
-            rec = self.entities[eid]
-            if len(kept_dorm) < self.cfg.k_max_dormant and dorm_tok_total + rec.stored_tokens <= self.cfg.b_dorm:
-                kept_dorm.append(eid)
-                dorm_tok_total += rec.stored_tokens
-            else:
-                rec.status = "evicted"
-                rec.k_blocks.clear()
-                rec.v_blocks.clear()
-                self.telemetry["events"].append({
-                    "segment": segment_idx,
-                    "event": "lru_evicted",
-                    "entity_id": eid,
-                    "name": rec.name,
-                })
-
-        self.dormant_ids = kept_dorm
-        self.telemetry["max_dormant_tokens"] = max(int(self.telemetry["max_dormant_tokens"]), dorm_tok_total)
+        if defer_eviction:
+            self.dormant_ids = all_dorm
+            dorm_tok_total = sum(self.entities[eid].stored_tokens for eid in all_dorm)
+        else:
+            dorm_tok_total = self._enforce_dormant_budget(segment_idx)
 
         # Optional P1 sink read-time masking index computation
         if self.cfg.use_p1_sink_masking and self.p1_sink_entities:

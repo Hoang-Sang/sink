@@ -23,10 +23,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-_REPO_CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for _es_cand in (_REPO_CODE, os.path.join(_REPO_CODE, "anchor_forcing_entity_sink")):
-    if os.path.isdir(os.path.join(_es_cand, "entity_sink")) and _es_cand not in sys.path:
-        sys.path.insert(0, _es_cand)
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_PARENT = os.path.dirname(_HERE)
+for _p in (_HERE, _PARENT):
+    if os.path.isdir(os.path.join(_p, "entity_sink")) and _p not in sys.path:
+        sys.path.insert(0, _p)
         break
 
 from entity_sink.config import EntitySinkConfig
@@ -37,6 +38,31 @@ from entity_sink.rope_ragged import (
     make_contiguous_frame_rope_indices,
     make_trimmed_local_rope_indices,
 )
+
+
+def build_sf_block_schedule(
+    num_frames: int,
+    num_frame_per_block: int,
+    independent_first_frame: bool = False,
+) -> List[int]:
+    """Compute and validate exact block frame sizes matching Self-Forcing's schedule."""
+    if num_frames <= 0:
+        raise ValueError(f"num_frames must be > 0, got {num_frames}")
+    if num_frame_per_block <= 0:
+        raise ValueError(f"num_frame_per_block must be > 0, got {num_frame_per_block}")
+    if independent_first_frame:
+        rem = num_frames - 1
+        if rem < 0 or rem % num_frame_per_block != 0:
+            raise ValueError(
+                f"With independent_first_frame=True, num_frames - 1 ({rem}) must be divisible by "
+                f"num_frame_per_block ({num_frame_per_block}); got num_frames={num_frames}."
+            )
+        return [1] + [num_frame_per_block] * (rem // num_frame_per_block)
+    if num_frames % num_frame_per_block != 0:
+        raise ValueError(
+            f"num_frames ({num_frames}) must be divisible by num_frame_per_block ({num_frame_per_block})."
+        )
+    return [num_frame_per_block] * (num_frames // num_frame_per_block)
 
 
 def flush_local_kv_cache(kv_cache_list, keep_tokens: int) -> None:
@@ -219,9 +245,9 @@ def _make_sf_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
 
         if has_active_ent:
             k_ent_raw, v_ent, t_ent, s_ent, raw_slices = ent_pack
-            # If sink_size == 0, shift entity temporal slots down to start at 0..2
-            if self_sa.sink_size == 0:
-                t_ent = (t_ent - bank.cfg.sink_frames).clamp(min=0)
+            # Align entity temporal slots strictly to [sink_size .. sink_size+2] (no collision with K_local)
+            if self_sa.sink_size != bank.cfg.sink_frames:
+                t_ent = (self_sa.sink_size + (t_ent - bank.cfg.sink_frames)).clamp(min=0)
             max_ent = max(0, self_sa.max_attention_size - used_tokens)
             if k_ent_raw.shape[1] > max_ent:
                 k_ent_raw = k_ent_raw[:, :max_ent]
@@ -405,8 +431,11 @@ class SelfForcingEntitySinkRunner:
 
         pipe = self.pipeline
         batch_size, num_output_frames, num_channels, height, width = noise.shape
-        num_blocks = num_output_frames // pipe.num_frame_per_block
-        all_num_frames = [pipe.num_frame_per_block] * num_blocks
+        all_num_frames = build_sf_block_schedule(
+            num_frames=num_output_frames,
+            num_frame_per_block=int(pipe.num_frame_per_block),
+            independent_first_frame=bool(getattr(pipe, "independent_first_frame", False)),
+        )
 
         cond_list = [pipe.text_encoder(text_prompts=p) for p in text_prompts_list]
         output = torch.zeros(
