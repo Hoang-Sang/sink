@@ -65,18 +65,34 @@ def build_sf_block_schedule(
     return [num_frame_per_block] * (num_frames // num_frame_per_block)
 
 
-def flush_local_kv_cache(kv_cache_list, keep_tokens: int) -> None:
-    """Flush rolling `K_local` tokens beyond `keep_tokens` on a `CAMERA_CUT` switch.
+def flush_local_kv_cache(kv_cache_list, keep_tokens: int, bridge_tokens: int = 0) -> None:
+    """Flush stale rolling `K_local` tokens beyond `keep_tokens` on a switch.
 
-    Works for both `sink_size == 0` (`keep_tokens = 0`) and `sink_size > 0` (`keep_tokens = sink_tokens`).
+    When `bridge_tokens > 0` (soft-bridge mode), preserves the most recent `bridge_tokens`
+    from the tail of `K_local` immediately after `keep_tokens` so the first block of the
+    new segment continues smoothly from the last generated frame without a hard jump.
     Preserves `global_end_index` so `current_end - global_end_index` advances `local_end_index` cleanly.
     """
     keep = max(0, int(keep_tokens))
+    bridge = max(0, int(bridge_tokens))
     for blk_cache in kv_cache_list:
         cur_loc = int(blk_cache["local_end_index"].item())
-        new_loc = min(cur_loc, keep)
+        cap = int(blk_cache["k"].shape[1])
+        keep_eff = min(cur_loc, keep)
+        avail_local = max(0, cur_loc - keep_eff)
+        take_bridge = min(bridge, avail_local, max(0, cap - keep_eff))
+        if take_bridge > 0:
+            src_start = cur_loc - take_bridge
+            if src_start != keep_eff:
+                blk_cache["k"][:, keep_eff : keep_eff + take_bridge] = (
+                    blk_cache["k"][:, src_start:cur_loc].clone()
+                )
+                blk_cache["v"][:, keep_eff : keep_eff + take_bridge] = (
+                    blk_cache["v"][:, src_start:cur_loc].clone()
+                )
+        new_loc = keep_eff + take_bridge
         blk_cache["local_end_index"].fill_(new_loc)
-        if new_loc < blk_cache["k"].shape[1]:
+        if new_loc < cap:
             blk_cache["k"][:, new_loc:].zero_()
             blk_cache["v"][:, new_loc:].zero_()
 
@@ -204,7 +220,16 @@ def _make_sf_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
             if current_start_frame >= self_sa.sink_size
             else None
         )
-        actual_sink_tokens = min(sink_tokens, local_end_index) if (sink_tokens > 0 and local_end_index > 0) else 0
+        mute_sink_now = (
+            bank.cfg.mute_sink_before_step > 0
+            and current_start_frame >= self_sa.sink_size
+            and (not bank.capture_clean_pass)
+            and bank.current_step_idx < bank.cfg.mute_sink_before_step
+        )
+        actual_sink_tokens = (
+            0 if mute_sink_now
+            else (min(sink_tokens, local_end_index) if (sink_tokens > 0 and local_end_index > 0) else 0)
+        )
         n_sink_f = actual_sink_tokens // frame_seqlen
         planned_sink_used = n_sink_f * frame_seqlen
         has_active_ent = (
@@ -481,7 +506,8 @@ class SelfForcingEntitySinkRunner:
                 core_m = _unwrap_wan_model(pipe.generator.model)
                 blk_sink_frames = int(getattr(core_m.blocks[0].self_attn, "sink_size", self.cfg.sink_frames))
                 keep_toks = 0 if self.cfg.flush_sink_on_camera_cut else (blk_sink_frames * pipe.frame_seq_length)
-                flush_local_kv_cache(pipe.kv_cache1, keep_tokens=keep_toks)
+                bridge_toks = int(self.cfg.switch_bridge_frames) * pipe.frame_seq_length
+                flush_local_kv_cache(pipe.kv_cache1, keep_tokens=keep_toks, bridge_tokens=bridge_toks)
 
             while current_start_frame < seg_end_frame and block_cursor < len(all_num_frames):
                 cur_num_frames = all_num_frames[block_cursor]

@@ -68,6 +68,8 @@ class EntitySinkConfig:
     camera_cut_sim_thresh: float = 0.70      # Trigger CAMERA_CUT when cos(prev_prompt_emb, cur_prompt_emb) < thresh
     camera_cut_on_disjoint_cast: bool = True # Trigger CAMERA_CUT when active entity sets have zero overlap
     flush_sink_on_camera_cut: bool = False   # Optional: also flush K_sink on hard camera/scene cuts
+    switch_bridge_frames: int = 0            # >0 (e.g. 1): keep last N local frames as smooth camera bridge on camera_cut
+    mute_sink_before_step: int = 0           # >0 (e.g. 1): mute static K_sink at early motion step (t=1000) to boost smooth dynamics
 
     # Extra tracking
     boilerplate_nouns: Tuple[str, ...] = field(default=(
@@ -96,6 +98,10 @@ class EntitySinkConfig:
             raise ValueError(f"region_mask_dilate must be >= 0, got {self.region_mask_dilate}")
         if not (-1.0 <= self.camera_cut_sim_thresh <= 1.0):
             raise ValueError(f"camera_cut_sim_thresh must be in [-1, 1], got {self.camera_cut_sim_thresh}")
+        if self.switch_bridge_frames < 0:
+            raise ValueError(f"switch_bridge_frames must be >= 0, got {self.switch_bridge_frames}")
+        if self.mute_sink_before_step < 0:
+            raise ValueError(f"mute_sink_before_step must be >= 0, got {self.mute_sink_before_step}")
 
     @classmethod
     def spatial_default(cls, **overrides) -> "EntitySinkConfig":
