@@ -42,7 +42,31 @@ class NewbornCandidate:
     pending_f_star: int = 0
     pending_global_frame: int = -1
     pending_spatial_idx: Optional[torch.Tensor] = None
+    pending_target_m: int = 0
+    pending_pool_scores: Optional[torch.Tensor] = None
     promoted_entity_id: Optional[int] = None
+
+
+def svd_rank1_sink_release(k_sink_raw: torch.Tensor, alpha: float) -> torch.Tensor:
+    """Preserve Rank-1 global attention-sink anchor per head and attenuate rank>=2 background by `alpha`.
+
+    Args:
+        k_sink_raw: Pre-RoPE sink keys of shape `[B, L_sink, H, D]`.
+        alpha: Attenuation factor in `[0.0, 1.0]` for rank >= 2 components.
+    """
+    if alpha >= 1.0 or k_sink_raw.numel() == 0 or k_sink_raw.shape[1] < 2:
+        return k_sink_raw
+    orig_dtype = k_sink_raw.dtype
+    b, l_sink, h, d = k_sink_raw.shape
+    k_flat = k_sink_raw.permute(0, 2, 1, 3).reshape(b * h, l_sink, d).float()
+    out_heads = []
+    for idx in range(b * h):
+        mat = k_flat[idx]
+        u, s, v = torch.svd_lowrank(mat, q=1, niter=4)
+        k_rank1 = (u * s.unsqueeze(0)) @ v.transpose(0, 1)
+        out_heads.append(k_rank1 + float(alpha) * (mat - k_rank1))
+    out = torch.stack(out_heads, dim=0).reshape(b, h, l_sink, d).permute(0, 2, 1, 3).contiguous()
+    return out.to(dtype=orig_dtype)
 
 
 @dataclass
@@ -468,13 +492,33 @@ class EntityBank:
 
             best_f = int(torch.argmax(frame_scores).item())
             best_f_score = float(frame_scores[best_f].item())
+            f_scores_cur = scores[best_f]
+            mu_cur = float(f_scores_cur.mean().item())
+            sigma_cur = float(f_scores_cur.std().item())
+            above_cur = int((f_scores_cur > (mu_cur + self.cfg.kappa_mask * sigma_cur)).sum().item())
+            m_cur = max(k_score, min(m_max_cap, above_cur))
+            if (
+                self.cfg.auto_2d_reanchor
+                and cand.promoted_entity_id is not None
+                and cand.promoted_entity_id in self.entities
+            ):
+                rec_cur = self.entities[cand.promoted_entity_id]
+                if not getattr(rec_cur, "_manual_target_box", False):
+                    _, cur_top_idx = torch.topk(f_scores_cur, k=m_cur, dim=-1)
+                    rec_cur.target_box = compute_spatial_box(
+                        cur_top_idx.to(torch.int16).cpu(), self.cfg.grid_h, self.cfg.grid_w
+                    )
             if best_f_score > cand.best_score:
-                f_scores = scores[best_f]
-                mu_s = float(f_scores.mean().item())
-                sigma_s = float(f_scores.std().item())
-                above_cnt = int((f_scores > (mu_s + self.cfg.kappa_mask * sigma_s)).sum().item())
-                m_mask = max(k_score, min(m_max_cap, above_cnt))
-                _, top_idx = torch.topk(f_scores, k=m_mask, dim=-1)
+                m_mask = m_cur
+                if self.cfg.use_svd_leverage_selection:
+                    pool_k = min(fs, max(m_mask, int(m_mask * 2)))
+                    top_vals, top_idx = torch.topk(f_scores_cur, k=pool_k, dim=-1)
+                    cand.pending_target_m = m_mask
+                    cand.pending_pool_scores = top_vals.detach().float().cpu()
+                else:
+                    _, top_idx = torch.topk(f_scores_cur, k=m_mask, dim=-1)
+                    cand.pending_target_m = m_mask
+                    cand.pending_pool_scores = None
 
                 cand.best_score = best_f_score
                 cand.pending_capture = True
@@ -498,6 +542,30 @@ class EntityBank:
                 continue
             f_off = cand.pending_f_star * fs
             s_idx = cand.pending_spatial_idx.long().to(device=k_unroped.device)
+            if (
+                block_idx == 0
+                and self.cfg.use_svd_leverage_selection
+                and cand.pending_target_m > 0
+                and int(s_idx.numel()) > cand.pending_target_m
+            ):
+                k_pool = k_unroped[0, f_off : f_off + fs][s_idx].detach().float()
+                k_mat = k_pool.reshape(int(s_idx.numel()), -1)
+                rank_q = min(self.cfg.svd_leverage_rank, k_mat.shape[0] - 1, k_mat.shape[1] - 1)
+                if rank_q >= 1:
+                    u_mat, _, _ = torch.svd_lowrank(k_mat, q=rank_q, niter=3)
+                    lev = (u_mat * u_mat).sum(dim=-1)
+                    lev = (lev - lev.min()) / (lev.max() - lev.min() + 1e-6)
+                    if cand.pending_pool_scores is not None and int(cand.pending_pool_scores.numel()) == int(s_idx.numel()):
+                        ca = cand.pending_pool_scores.to(device=lev.device, dtype=lev.dtype)
+                        ca = (ca - ca.min()) / (ca.max() - ca.min() + 1e-6)
+                    else:
+                        ca = torch.linspace(1.0, 0.0, steps=int(s_idx.numel()), device=lev.device, dtype=lev.dtype)
+                    w = float(self.cfg.svd_leverage_weight)
+                    combined = (1.0 - w) * ca + w * lev
+                    _, keep_pos = torch.topk(combined, k=cand.pending_target_m, dim=-1)
+                    s_idx = s_idx[keep_pos]
+                    cand.pending_spatial_idx = s_idx.to(torch.int16).cpu()
+                    cand.pending_pool_scores = None
             k_slice = k_unroped[:1, f_off : f_off + fs][:, s_idx].detach()
             v_slice = v[:1, f_off : f_off + fs][:, s_idx].detach()
             if self.cfg.device_offload_dormant:

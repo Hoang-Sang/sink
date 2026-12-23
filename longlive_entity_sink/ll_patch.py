@@ -23,14 +23,11 @@ import torch
 import torch.nn.functional as F
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_PARENT = os.path.dirname(_HERE)
-for _p in (_HERE, _PARENT):
-    if os.path.isdir(os.path.join(_p, "entity_sink")) and _p not in sys.path:
-        sys.path.insert(0, _p)
-        break
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 from entity_sink.config import EntitySinkConfig
-from entity_sink.entity_bank import EntityBank
+from entity_sink.entity_bank import EntityBank, svd_rank1_sink_release
 from entity_sink.rope_ragged import (
     apply_ragged_3d_rope,
     build_region_gated_attn_mask,
@@ -544,6 +541,17 @@ class LongLiveEntitySinkRunner:
                 tokenizer_wrapper=tok_wrapper,
                 shot_plan=shot_plan,
             )
+
+            if seg_idx == 1 and self.cfg.use_svd_rank1_sink_release and not self.cfg.flush_sink_on_camera_cut:
+                core_m = _unwrap_wan_model(pipe.generator.model)
+                blk_sink_frames = int(getattr(core_m.blocks[0].self_attn, "sink_size", self.cfg.sink_frames))
+                sink_toks = blk_sink_frames * pipe.frame_seq_length
+                if sink_toks > 0:
+                    for _blk_cache in pipe.kv_cache1:
+                        if int(_blk_cache["local_end_index"].item()) >= sink_toks:
+                            _blk_cache["k"][:, :sink_toks] = svd_rank1_sink_release(
+                                _blk_cache["k"][:, :sink_toks], alpha=self.cfg.svd_bg_sink_alpha
+                            )
 
             if seg_idx > 0 and switch_mode == "camera_cut" and self.cfg.enable_adaptive_switch:
                 core_m = _unwrap_wan_model(pipe.generator.model)

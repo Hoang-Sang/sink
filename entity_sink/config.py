@@ -70,6 +70,13 @@ class EntitySinkConfig:
     flush_sink_on_camera_cut: bool = False   # Optional: also flush K_sink on hard camera/scene cuts
     switch_bridge_frames: int = 0            # >0 (e.g. 1): keep last N local frames as smooth camera bridge on camera_cut
     mute_sink_before_step: int = 0           # >0 (e.g. 1): mute static K_sink at early motion step (t=1000) to boost smooth dynamics
+    # SVD-guided Foreground Selection, Rank-1 Sink Release & Dynamic 2D Re-Anchoring
+    use_svd_leverage_selection: bool = False # True => combine cross-attn with Pre-RoPE SVD leverage scores to select diverse patches
+    svd_leverage_rank: int = 8               # Truncated SVD rank r for leverage score computation
+    svd_leverage_weight: float = 0.5         # Blend weight w in (1-w)*cross_attn + w*leverage_score
+    use_svd_rank1_sink_release: bool = False # True => keep Rank-1 global anchor in K_sink and attenuate rank>=2 background after seg 0
+    svd_bg_sink_alpha: float = 0.25          # Attenuation factor alpha in [0, 1] for rank>=2 K_sink components
+    auto_2d_reanchor: bool = False           # True => dynamically update entity target_box from t=500 cross-attention when no shot_plan box is set
 
     # Extra tracking
     boilerplate_nouns: Tuple[str, ...] = field(default=(
@@ -102,6 +109,12 @@ class EntitySinkConfig:
             raise ValueError(f"switch_bridge_frames must be >= 0, got {self.switch_bridge_frames}")
         if self.mute_sink_before_step < 0:
             raise ValueError(f"mute_sink_before_step must be >= 0, got {self.mute_sink_before_step}")
+        if self.svd_leverage_rank < 1:
+            raise ValueError(f"svd_leverage_rank must be >= 1, got {self.svd_leverage_rank}")
+        if not (0.0 <= self.svd_leverage_weight <= 1.0):
+            raise ValueError(f"svd_leverage_weight must be in [0, 1], got {self.svd_leverage_weight}")
+        if not (0.0 <= self.svd_bg_sink_alpha <= 1.0):
+            raise ValueError(f"svd_bg_sink_alpha must be in [0, 1], got {self.svd_bg_sink_alpha}")
 
     @classmethod
     def spatial_default(cls, **overrides) -> "EntitySinkConfig":
