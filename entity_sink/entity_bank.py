@@ -75,30 +75,24 @@ def svd_rank1_sink_release(k_sink_raw: torch.Tensor, alpha: float) -> torch.Tens
 
 def compute_exact_per_head_leverage_scores(
     k_pool: torch.Tensor,
-    rank_r: int = 8,
     regularizer: float = 5e-3,
 ) -> torch.Tensor:
-    """Exact batched per-head leverage scores via Compactor Gram identity (arXiv:2507.08143, Eq. 2).
+    """Parameter-free exact per-head ridge leverage scores (Compactor, arXiv:2507.08143, Eq. 2).
 
     Given pre-RoPE candidate keys `k_pool` of shape `[N, H, D]`:
-      1. Mean-center each head along the token axis (removes shared DC offset).
+      1. Mean-center each head along the token axis.
       2. Form batched Gram matrix `G = K^T K + reg * I` of shape `[H, D, D]`.
-      3. Run batched `eigh(G)` and keep the top-`r` eigenpairs `(V_r, S_r^2)`.
-      4. Recover `U_r = K V_r S_r^{-1}` and compute `ell_p = mean_h ||U_r[h, p, :]||_2^2`.
+      3. Compute exact ridge leverage scores `ell_p = mean_h (K_h G_h^{-1} K_h^T)_{p,p}` via `eigh`.
+    Zero rank or weighting hyperparameters required.
     """
-    n_tok, h, d = k_pool.shape
     x = k_pool.permute(1, 0, 2).float()  # [H, N, D]
-    x = x - x.mean(dim=1, keepdim=True)  # Compactor mean-centering
+    x = x - x.mean(dim=1, keepdim=True)
     gram = torch.bmm(x.transpose(1, 2), x)  # [H, D, D]
     gram.diagonal(dim1=-2, dim2=-1).add_(regularizer)
-    evals, evecs = torch.linalg.eigh(gram)  # ascending eigenvalues
-    r_eff = max(1, min(int(rank_r), d, n_tok))
-    top_evals = evals[:, -r_eff:].clamp_min(1e-6)  # [H, r]
-    top_evecs = evecs[:, :, -r_eff:]               # [H, D, r]
-    sv = top_evecs * top_evals.rsqrt().unsqueeze(1)  # [H, D, r]
-    u_r = torch.bmm(x, sv)                           # [H, N, r]
-    lev = (u_r * u_r).sum(dim=-1).clamp_min(0.0).mean(dim=0)  # [N]
-    return lev
+    evals, evecs = torch.linalg.eigh(gram)
+    inv_sqrt = evecs * evals.clamp_min(1e-6).rsqrt().unsqueeze(1)  # [H, D, D]
+    u = torch.bmm(x, inv_sqrt)  # [H, N, D]
+    return (u * u).sum(dim=-1).clamp_min(0.0).mean(dim=0)  # [N]
 
 
 @dataclass
@@ -581,18 +575,15 @@ class EntityBank:
                 and int(s_idx.numel()) > cand.pending_target_m
             ):
                 k_pool = k_unroped[0, f_off : f_off + fs][s_idx].detach()
-                lev = compute_exact_per_head_leverage_scores(
-                    k_pool, rank_r=self.cfg.svd_leverage_rank, regularizer=5e-3
-                )
-                # Compactor z-score normalization (robust to single-patch outliers)
+                lev = compute_exact_per_head_leverage_scores(k_pool)
+                # Parameter-free equal z-score sum: z(cross_attn) + z(ridge_leverage)
                 lev_z = (lev - lev.mean()) / (lev.std() + 1e-6)
                 if cand.pending_pool_scores is not None and int(cand.pending_pool_scores.numel()) == int(s_idx.numel()):
                     ca = cand.pending_pool_scores.to(device=lev.device, dtype=lev.dtype)
                 else:
                     ca = torch.linspace(1.0, 0.0, steps=int(s_idx.numel()), device=lev.device, dtype=lev.dtype)
                 ca_z = (ca - ca.mean()) / (ca.std() + 1e-6)
-                w = float(self.cfg.svd_leverage_weight)
-                combined = (1.0 - w) * ca_z + w * lev_z
+                combined = ca_z + lev_z
                 _, keep_pos = torch.topk(combined, k=cand.pending_target_m, dim=-1)
                 s_idx = s_idx[keep_pos]
                 cand.pending_spatial_idx = s_idx.to(torch.int16).cpu()
