@@ -48,25 +48,57 @@ class NewbornCandidate:
 
 
 def svd_rank1_sink_release(k_sink_raw: torch.Tensor, alpha: float) -> torch.Tensor:
-    """Preserve Rank-1 global attention-sink anchor per head and attenuate rank>=2 background by `alpha`.
+    """Exact batched Eckart-Young Rank-1 sink preservation + residual attenuation (zero loops).
+
+    Computes the exact top-1 right singular vector `v1` per head from the batched `[B*H, D, D]`
+    Gram matrix `K^T K` via `torch.linalg.eigh` (Compactor / KQ-SVD Gram formulation):
+        K_1 = (K v_1) v_1^T,    K_rel = K_1 + alpha * (K - K_1)
 
     Args:
         k_sink_raw: Pre-RoPE sink keys of shape `[B, L_sink, H, D]`.
-        alpha: Attenuation factor in `[0.0, 1.0]` for rank >= 2 components.
+        alpha: Attenuation factor in `[0.0, 1.0]` for rank >= 2 background components.
     """
     if alpha >= 1.0 or k_sink_raw.numel() == 0 or k_sink_raw.shape[1] < 2:
         return k_sink_raw
     orig_dtype = k_sink_raw.dtype
     b, l_sink, h, d = k_sink_raw.shape
     k_flat = k_sink_raw.permute(0, 2, 1, 3).reshape(b * h, l_sink, d).float()
-    out_heads = []
-    for idx in range(b * h):
-        mat = k_flat[idx]
-        u, s, v = torch.svd_lowrank(mat, q=1, niter=4)
-        k_rank1 = (u * s.unsqueeze(0)) @ v.transpose(0, 1)
-        out_heads.append(k_rank1 + float(alpha) * (mat - k_rank1))
-    out = torch.stack(out_heads, dim=0).reshape(b, h, l_sink, d).permute(0, 2, 1, 3).contiguous()
+    # Batched Gram matrix [B*H, D, D] + small diagonal stabilizer
+    gram = torch.bmm(k_flat.transpose(1, 2), k_flat)
+    gram.diagonal(dim1=-2, dim2=-1).add_(1e-6)
+    _, evecs = torch.linalg.eigh(gram)  # ascending eigenvalues -> last column is exact v_1
+    v1 = evecs[:, :, -1:]  # [B*H, D, 1]
+    k_rank1 = torch.bmm(torch.bmm(k_flat, v1), v1.transpose(1, 2))  # exact sigma_1 * u_1 * v_1^T
+    out = (k_rank1 + float(alpha) * (k_flat - k_rank1)).reshape(b, h, l_sink, d).permute(0, 2, 1, 3).contiguous()
     return out.to(dtype=orig_dtype)
+
+
+def compute_exact_per_head_leverage_scores(
+    k_pool: torch.Tensor,
+    rank_r: int = 8,
+    regularizer: float = 5e-3,
+) -> torch.Tensor:
+    """Exact batched per-head leverage scores via Compactor Gram identity (arXiv:2507.08143, Eq. 2).
+
+    Given pre-RoPE candidate keys `k_pool` of shape `[N, H, D]`:
+      1. Mean-center each head along the token axis (removes shared DC offset).
+      2. Form batched Gram matrix `G = K^T K + reg * I` of shape `[H, D, D]`.
+      3. Run batched `eigh(G)` and keep the top-`r` eigenpairs `(V_r, S_r^2)`.
+      4. Recover `U_r = K V_r S_r^{-1}` and compute `ell_p = mean_h ||U_r[h, p, :]||_2^2`.
+    """
+    n_tok, h, d = k_pool.shape
+    x = k_pool.permute(1, 0, 2).float()  # [H, N, D]
+    x = x - x.mean(dim=1, keepdim=True)  # Compactor mean-centering
+    gram = torch.bmm(x.transpose(1, 2), x)  # [H, D, D]
+    gram.diagonal(dim1=-2, dim2=-1).add_(regularizer)
+    evals, evecs = torch.linalg.eigh(gram)  # ascending eigenvalues
+    r_eff = max(1, min(int(rank_r), d, n_tok))
+    top_evals = evals[:, -r_eff:].clamp_min(1e-6)  # [H, r]
+    top_evecs = evecs[:, :, -r_eff:]               # [H, D, r]
+    sv = top_evecs * top_evals.rsqrt().unsqueeze(1)  # [H, D, r]
+    u_r = torch.bmm(x, sv)                           # [H, N, r]
+    lev = (u_r * u_r).sum(dim=-1).clamp_min(0.0).mean(dim=0)  # [N]
+    return lev
 
 
 @dataclass
@@ -548,24 +580,23 @@ class EntityBank:
                 and cand.pending_target_m > 0
                 and int(s_idx.numel()) > cand.pending_target_m
             ):
-                k_pool = k_unroped[0, f_off : f_off + fs][s_idx].detach().float()
-                k_mat = k_pool.reshape(int(s_idx.numel()), -1)
-                rank_q = min(self.cfg.svd_leverage_rank, k_mat.shape[0] - 1, k_mat.shape[1] - 1)
-                if rank_q >= 1:
-                    u_mat, _, _ = torch.svd_lowrank(k_mat, q=rank_q, niter=3)
-                    lev = (u_mat * u_mat).sum(dim=-1)
-                    lev = (lev - lev.min()) / (lev.max() - lev.min() + 1e-6)
-                    if cand.pending_pool_scores is not None and int(cand.pending_pool_scores.numel()) == int(s_idx.numel()):
-                        ca = cand.pending_pool_scores.to(device=lev.device, dtype=lev.dtype)
-                        ca = (ca - ca.min()) / (ca.max() - ca.min() + 1e-6)
-                    else:
-                        ca = torch.linspace(1.0, 0.0, steps=int(s_idx.numel()), device=lev.device, dtype=lev.dtype)
-                    w = float(self.cfg.svd_leverage_weight)
-                    combined = (1.0 - w) * ca + w * lev
-                    _, keep_pos = torch.topk(combined, k=cand.pending_target_m, dim=-1)
-                    s_idx = s_idx[keep_pos]
-                    cand.pending_spatial_idx = s_idx.to(torch.int16).cpu()
-                    cand.pending_pool_scores = None
+                k_pool = k_unroped[0, f_off : f_off + fs][s_idx].detach()
+                lev = compute_exact_per_head_leverage_scores(
+                    k_pool, rank_r=self.cfg.svd_leverage_rank, regularizer=5e-3
+                )
+                # Compactor z-score normalization (robust to single-patch outliers)
+                lev_z = (lev - lev.mean()) / (lev.std() + 1e-6)
+                if cand.pending_pool_scores is not None and int(cand.pending_pool_scores.numel()) == int(s_idx.numel()):
+                    ca = cand.pending_pool_scores.to(device=lev.device, dtype=lev.dtype)
+                else:
+                    ca = torch.linspace(1.0, 0.0, steps=int(s_idx.numel()), device=lev.device, dtype=lev.dtype)
+                ca_z = (ca - ca.mean()) / (ca.std() + 1e-6)
+                w = float(self.cfg.svd_leverage_weight)
+                combined = (1.0 - w) * ca_z + w * lev_z
+                _, keep_pos = torch.topk(combined, k=cand.pending_target_m, dim=-1)
+                s_idx = s_idx[keep_pos]
+                cand.pending_spatial_idx = s_idx.to(torch.int16).cpu()
+                cand.pending_pool_scores = None
             k_slice = k_unroped[:1, f_off : f_off + fs][:, s_idx].detach()
             v_slice = v[:1, f_off : f_off + fs][:, s_idx].detach()
             if self.cfg.device_offload_dormant:
