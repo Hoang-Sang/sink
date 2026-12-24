@@ -459,6 +459,7 @@ class SelfForcingEntitySinkRunner:
         """Run multi-segment interactive streaming on Self-Forcing's CausalInferencePipeline."""
         self.attach()
         self.bank.reset()
+        self.bank.telemetry["switch_latent_frames"] = []
         self.bank.telemetry["region_guidance"] = []
         self.bank.telemetry["background_anchor"] = []
 
@@ -501,6 +502,7 @@ class SelfForcingEntitySinkRunner:
                 valid_len = int(prompt_embeds.shape[1])
 
             if seg_idx > 0:
+                self.bank.telemetry["switch_latent_frames"].append(current_start_frame)
                 pipe._initialize_crossattn_cache(batch_size=batch_size, dtype=noise.dtype, device=noise.device)
 
             shot_plan = shot_plans[seg_idx] if (shot_plans is not None and seg_idx < len(shot_plans)) else None
