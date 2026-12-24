@@ -30,9 +30,13 @@ if _HERE not in sys.path:
 from entity_sink.config import EntitySinkConfig
 from entity_sink.entity_bank import EntityBank, svd_rank1_sink_release
 if __package__:
-    from .region_guidance import background_preservation_mask
+    from .region_guidance import (
+        background_anchor_statistics, background_preservation_mask, stabilize_background_appearance,
+    )
 else:
-    from region_guidance import background_preservation_mask
+    from region_guidance import (
+        background_anchor_statistics, background_preservation_mask, stabilize_background_appearance,
+    )
 from entity_sink.rope_ragged import (
     apply_ragged_3d_rope,
     build_region_gated_attn_mask,
@@ -450,11 +454,13 @@ class SelfForcingEntitySinkRunner:
         switch_frame_indices: Sequence[int],
         return_latents: bool = False,
         shot_plans: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
+        stabilize_background: bool = False,
     ):
         """Run multi-segment interactive streaming on Self-Forcing's CausalInferencePipeline."""
         self.attach()
         self.bank.reset()
         self.bank.telemetry["region_guidance"] = []
+        self.bank.telemetry["background_anchor"] = []
 
         pipe = self.pipeline
         batch_size, num_output_frames, num_channels, height, width = noise.shape
@@ -477,6 +483,9 @@ class SelfForcingEntitySinkRunner:
         segment_boundaries = [0] + list(switch_frame_indices) + [num_output_frames]
         current_start_frame = 0
         block_cursor = 0
+        appearance_reference = None
+        appearance_reference_start = 0
+        appearance_reference_boxes = []
 
         for seg_idx in range(len(text_prompts_list)):
             seg_end_frame = segment_boundaries[seg_idx + 1]
@@ -528,6 +537,18 @@ class SelfForcingEntitySinkRunner:
                 reference_mask = background_preservation_mask(edit_boxes, height, width, noise.device)
                 reference_frame = output[:, current_start_frame - 1 : current_start_frame]
 
+            if switch_mode == "camera_cut":
+                appearance_reference = None
+                appearance_reference_boxes = []
+            appearance_mask = None
+            appearance_statistics = None
+            if stabilize_background and edit_boxes:
+                appearance_mask = background_preservation_mask(
+                    [*appearance_reference_boxes, *edit_boxes], height, width, noise.device
+                )
+                if appearance_reference is not None:
+                    appearance_statistics = background_anchor_statistics(appearance_reference, appearance_mask)
+
             while current_start_frame < seg_end_frame and block_cursor < len(all_num_frames):
                 cur_num_frames = all_num_frames[block_cursor]
                 block_cursor += 1
@@ -571,6 +592,22 @@ class SelfForcingEntitySinkRunner:
                             torch.randn_like(denoised_pred.flatten(0, 1)),
                             next_t * torch.ones([batch_size * cur_num_frames], device=noise.device, dtype=torch.long),
                         ).unflatten(0, denoised_pred.shape[:2])
+
+                if appearance_mask is not None:
+                    if appearance_reference is None:
+                        appearance_reference = denoised_pred.detach().clone()
+                        appearance_reference_start = current_start_frame
+                        appearance_reference_boxes = list(edit_boxes)
+                        appearance_statistics = background_anchor_statistics(appearance_reference, appearance_mask)
+                    else:
+                        denoised_pred = stabilize_background_appearance(
+                            denoised_pred, appearance_mask, appearance_statistics
+                        )
+                        self.bank.telemetry["background_anchor"].append({
+                            "segment": seg_idx,
+                            "reference_latent_frame": appearance_reference_start,
+                            "target_latent_frame": current_start_frame,
+                        })
 
                 output[:, current_start_frame : current_start_frame + cur_num_frames] = denoised_pred
 
