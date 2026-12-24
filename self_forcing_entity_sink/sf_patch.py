@@ -29,6 +29,10 @@ if _HERE not in sys.path:
 
 from entity_sink.config import EntitySinkConfig
 from entity_sink.entity_bank import EntityBank, svd_rank1_sink_release
+if __package__:
+    from .region_guidance import background_preservation_mask
+else:
+    from region_guidance import background_preservation_mask
 from entity_sink.rope_ragged import (
     apply_ragged_3d_rope,
     build_region_gated_attn_mask,
@@ -450,6 +454,7 @@ class SelfForcingEntitySinkRunner:
         """Run multi-segment interactive streaming on Self-Forcing's CausalInferencePipeline."""
         self.attach()
         self.bank.reset()
+        self.bank.telemetry["region_guidance"] = []
 
         pipe = self.pipeline
         batch_size, num_output_frames, num_channels, height, width = noise.shape
@@ -517,6 +522,12 @@ class SelfForcingEntitySinkRunner:
                 bridge_toks = int(self.cfg.switch_bridge_frames) * pipe.frame_seq_length
                 flush_local_kv_cache(pipe.kv_cache1, keep_tokens=keep_toks, bridge_tokens=bridge_toks)
 
+            edit_boxes = shot_plan.get("edit_boxes") if shot_plan else None
+            reference_mask = None
+            if seg_idx > 0 and current_start_frame > 0 and switch_mode == "continuous" and edit_boxes:
+                reference_mask = background_preservation_mask(edit_boxes, height, width, noise.device)
+                reference_frame = output[:, current_start_frame - 1 : current_start_frame]
+
             while current_start_frame < seg_end_frame and block_cursor < len(all_num_frames):
                 cur_num_frames = all_num_frames[block_cursor]
                 block_cursor += 1
@@ -541,6 +552,20 @@ class SelfForcingEntitySinkRunner:
 
                     if step_idx < len(pipe.denoising_step_list) - 1:
                         next_t = pipe.denoising_step_list[step_idx + 1]
+                        if reference_mask is not None:
+                            denoised_pred = torch.lerp(
+                                denoised_pred.float(), reference_frame.float(), reference_mask
+                            ).to(denoised_pred.dtype)
+                            self.bank.telemetry["region_guidance"].append({
+                                "segment": seg_idx,
+                                "reference_latent_frame": current_start_frame - 1,
+                                "target_latent_frame": current_start_frame,
+                                "target_latent_frame_count": cur_num_frames,
+                                "edit_boxes": edit_boxes,
+                                "mean_preservation_weight": float(reference_mask.mean().item()),
+                                "next_timestep": int(next_t),
+                            })
+                            reference_mask = None
                         noisy_input = pipe.scheduler.add_noise(
                             denoised_pred.flatten(0, 1),
                             torch.randn_like(denoised_pred.flatten(0, 1)),
