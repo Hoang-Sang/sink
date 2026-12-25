@@ -10,11 +10,8 @@ import torch
 import torch.nn as nn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODE_ROOT = os.path.dirname(HERE)
-ES_PARENT = CODE_ROOT if os.path.isdir(os.path.join(CODE_ROOT, "entity_sink")) else os.path.join(CODE_ROOT, "anchor_forcing_entity_sink")
-for _p in (HERE, ES_PARENT):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 from entity_sink.config import EntitySinkConfig
 from entity_sink.entity_bank import EntityBank, EntityRecord
@@ -203,6 +200,126 @@ class TestSelfForcingEntitySink(unittest.TestCase):
             self.assertEqual(kv_cache["local_end_index"].item(), (sink_size + 1) * fs)
             self.assertLessEqual(bank.telemetry["max_active_kv_tokens"], 4 * fs)
             detach_self_forcing_entity_sink(model)
+
+    def test_looped_readiness_no_dormant_and_pre_switch_eviction(self) -> None:
+        gh, gw = 10, 12
+        fs = gh * gw
+        cfg = EntitySinkConfig.looped_readiness_default(
+            c_max=6 * fs,
+            frame_seqlen=fs,
+            grid_h=gh,
+            grid_w=gw,
+            sink_frames=1,
+            local_attn_size=6,
+            rope_max_frames=21,
+            b_ent=40,
+            m_min=10,
+            m_max=30,
+            probe_layers=(0,),
+        )
+        self.assertTrue(cfg.use_looped_readiness)
+        self.assertTrue(cfg.active_only_no_dormant)
+        self.assertEqual(cfg.b_dorm, 0)
+        self.assertFalse(cfg.use_svd_leverage_selection)
+
+        captured_k_lens = []
+        def _spy_attn(q, k, v):
+            captured_k_lens.append(int(k.shape[1]))
+            return _mock_attn(q, k, v)
+
+        class _MockHF:
+            is_fast = True
+            def __call__(self, texts, **kwargs):
+                text = texts[0] if isinstance(texts, list) else texts
+                words = text.split()
+                offs = []
+                pos = 0
+                for w in words:
+                    i = text.find(w, pos)
+                    offs.append((i, i + len(w)))
+                    pos = i + len(w)
+                offs.append((0, 0))
+                return {"input_ids": [list(range(len(offs)))], "offset_mapping": [offs]}
+        tok_wrap = type("TW", (), {"tokenizer": _MockHF()})()
+
+        model = _MockSFModel(sink_size=1, num_blocks=2, frame_seqlen=fs)
+        for blk in model.blocks:
+            blk.self_attn.local_attn_size = 6
+            blk.self_attn.max_attention_size = 6 * fs
+        bank = EntityBank(cfg, num_blocks=2)
+        attach_self_forcing_entity_sink(model, bank, _spy_attn, _mock_causal_rope)
+
+        # Segment 0: street artist + transient cat (cat should NOT sleep in Seg 1)
+        p0 = "A street artist paints a colorful mural beside an alley cat"
+        emb0 = torch.randn(1, 12, 16)
+        bank.begin_segment(0, p0, emb0, 11, tok_wrap)
+        bank.current_step_idx = 2
+        bank.probe_active = True
+        ca0 = torch.randn(1, 3 * fs, 11)
+        bank.record_cross_attn(0, ca0)
+        bank.finalize_block_probe(3, block_start_frame=0)
+
+        freqs = torch.polar(torch.ones(64, 4, dtype=torch.float64), torch.zeros(64, 4, dtype=torch.float64))
+        kv_cache = {
+            "k": torch.randn(1, 6 * fs, 2, 8),
+            "v": torch.randn(1, 6 * fs, 2, 8),
+            "global_end_index": torch.tensor([6 * fs]),
+            "local_end_index": torch.tensor([6 * fs]),
+        }
+        x3 = torch.randn(1, 3 * fs, 16)
+        grid_sizes = torch.tensor([[3, gh, gw]])
+
+        bank.probe_active = False
+        bank.capture_clean_pass = True
+        model.blocks[0].self_attn(x3, None, grid_sizes, freqs, None, kv_cache=kv_cache, current_start=3 * fs)
+        model.blocks[1].self_attn(x3, None, grid_sizes, freqs, None, kv_cache=kv_cache, current_start=3 * fs)
+        bank.capture_clean_pass = False
+        bank.clear_pending_captures()
+        bank.finish_block()
+        self.assertIsNotNone(bank.last_patch_features)
+        self.assertEqual(bank.last_patch_features.shape[0], fs)
+
+        # Switch at latent frame 6: alley cat disappears, curious child enters
+        bank.note_switch_frame(6)
+        p1 = "The street artist welcomes a small curious child holding a red balloon"
+        emb1 = emb0.clone()
+        emb1[0, 5:] = torch.randn(7, 16)
+        bank.begin_segment(1, p1, emb1, 12, tok_wrap)
+        self.assertEqual(bank.dormant_ids, [])
+        self.assertEqual(bank.telemetry["max_dormant_tokens"], 0)
+
+        # Block 0 after switch (frame 6, generating 3 frames -> 2 pre-switch local frames in 5-frame rolling window)
+        bank.current_step_idx = 0
+        self.assertTrue(bank.should_tap_noise_cross_attn())
+        model.blocks[0].cross_attn(x3, torch.randn(1, 12, 16), None)
+        m_t1000 = bank.get_looped_local_evict_mask(torch.device("cpu"))
+        self.assertIsNotNone(m_t1000)
+        n_drop_1000 = int(m_t1000.sum().item())
+        self.assertGreater(n_drop_1000, 0)
+
+        captured_k_lens.clear()
+        out_b0 = model.blocks[0].self_attn(x3, None, grid_sizes, freqs, None, kv_cache=kv_cache, current_start=6 * fs)
+        self.assertTrue(torch.isfinite(out_b0).all())
+        # Full 6*fs minus 2 pre-switch frames * n_drop_1000 evicted tokens
+        self.assertEqual(captured_k_lens[-1], 6 * fs - 2 * n_drop_1000)
+
+        bank.current_step_idx = 1
+        m_t750 = bank.get_looped_local_evict_mask(torch.device("cpu"))
+        self.assertIsNotNone(m_t750)
+        self.assertLess(int(m_t750.sum().item()), n_drop_1000)
+
+        bank.current_step_idx = 2
+        self.assertIsNone(bank.get_looped_local_evict_mask(torch.device("cpu")))
+        bank.finish_block()
+
+        # Block 1 after switch (frame 9): post_sw_toks = 3*fs -> all 5 local frames are post-switch (6..11), 0 evicted!
+        bank.current_step_idx = 0
+        captured_k_lens.clear()
+        out_b1 = model.blocks[0].self_attn(x3, None, grid_sizes, freqs, None, kv_cache=kv_cache, current_start=9 * fs)
+        self.assertTrue(torch.isfinite(out_b1).all())
+        self.assertEqual(captured_k_lens[-1], 6 * fs)
+        self.assertLessEqual(bank.telemetry["max_active_kv_tokens"], 6 * fs)
+        detach_self_forcing_entity_sink(model)
 
 
 if __name__ == "__main__":

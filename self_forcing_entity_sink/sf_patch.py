@@ -28,7 +28,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from entity_sink.config import EntitySinkConfig
-from entity_sink.entity_bank import EntityBank, svd_rank1_sink_release
+from entity_sink.entity_bank import EntityBank
 if __package__:
     from .region_guidance import (
         background_anchor_statistics, background_preservation_mask, stabilize_background_appearance,
@@ -121,7 +121,9 @@ def _unwrap_wan_model(model):
 
 def _make_sf_cross_attn_hook(block_idx: int, bank: EntityBank, orig_forward):
     def hooked_cross_forward(self_ca, x, context, context_lens, crossattn_cache=None):
-        if bank.probe_active and block_idx in bank.cfg.probe_layers and bank.current_valid_len > 0:
+        need_probe = bank.probe_active
+        need_noise_tap = bank.should_tap_noise_cross_attn()
+        if (need_probe or need_noise_tap) and block_idx in bank.cfg.probe_layers and bank.current_valid_len > 0:
             b, l_q, n, d = x.size(0), x.size(1), self_ca.num_heads, self_ca.head_dim
             q = self_ca.norm_q(self_ca.q(x)).view(b, l_q, n, d)
             if crossattn_cache is not None and crossattn_cache.get("is_init", False):
@@ -143,7 +145,10 @@ def _make_sf_cross_attn_hook(block_idx: int, bank: EntityBank, orig_forward):
                 centered = p_f.view(b, l_q, l_valid)
             else:
                 centered = probs - probs.mean(dim=1, keepdim=True)
-            bank.record_cross_attn(block_idx, centered)
+            if need_probe:
+                bank.record_cross_attn(block_idx, centered)
+            if need_noise_tap:
+                bank.record_noise_level_cross_attn(block_idx, centered)
 
         return orig_forward(x, context, context_lens, crossattn_cache=crossattn_cache)
 
@@ -311,6 +316,22 @@ def _make_sf_self_attn_hook(block_idx: int, bank: EntityBank, attn_fn, causal_ro
                 device=k.device,
                 min_temporal_frame=local_base_frame,
             )
+            evict_mask_1f = bank.get_looped_local_evict_mask(device=k.device)
+            if evict_mask_1f is not None and take_local > num_new_tokens:
+                if bank.last_switch_frame > 0:
+                    post_sw_toks = max(0, current_start_frame - bank.last_switch_frame) * frame_seqlen
+                    pre_sw_len = max(0, take_local - (num_new_tokens + post_sw_toks))
+                else:
+                    pre_sw_len = take_local - num_new_tokens
+                if pre_sw_len > 0:
+                    hist_keep = ~evict_mask_1f[s_loc[:pre_sw_len]]
+                    tail_keep = torch.ones(take_local - pre_sw_len, dtype=torch.bool, device=k.device)
+                    full_keep = torch.cat([hist_keep, tail_keep], dim=0)
+                    if bool(full_keep.any().item()):
+                        k_loc_raw = k_loc_raw[:, full_keep]
+                        v_loc = v_loc[:, full_keep]
+                        t_loc = t_loc[full_keep]
+                        s_loc = s_loc[full_keep]
             k_loc = apply_ragged_3d_rope(
                 k_loc_raw, t_loc, s_loc, freqs, grid_w=bank.cfg.grid_w
             ).type_as(v)
@@ -459,7 +480,6 @@ class SelfForcingEntitySinkRunner:
         """Run multi-segment interactive streaming on Self-Forcing's CausalInferencePipeline."""
         self.attach()
         self.bank.reset()
-        self.bank.telemetry["switch_latent_frames"] = []
         self.bank.telemetry["region_guidance"] = []
         self.bank.telemetry["background_anchor"] = []
 
@@ -502,7 +522,7 @@ class SelfForcingEntitySinkRunner:
                 valid_len = int(prompt_embeds.shape[1])
 
             if seg_idx > 0:
-                self.bank.telemetry["switch_latent_frames"].append(current_start_frame)
+                self.bank.note_switch_frame(current_start_frame)
                 pipe._initialize_crossattn_cache(batch_size=batch_size, dtype=noise.dtype, device=noise.device)
 
             shot_plan = shot_plans[seg_idx] if (shot_plans is not None and seg_idx < len(shot_plans)) else None
@@ -514,17 +534,6 @@ class SelfForcingEntitySinkRunner:
                 tokenizer_wrapper=tok_wrapper,
                 shot_plan=shot_plan,
             )
-
-            if seg_idx == 1 and self.cfg.use_svd_rank1_sink_release and not self.cfg.flush_sink_on_camera_cut:
-                core_m = _unwrap_wan_model(pipe.generator.model)
-                blk_sink_frames = int(getattr(core_m.blocks[0].self_attn, "sink_size", self.cfg.sink_frames))
-                sink_toks = blk_sink_frames * pipe.frame_seq_length
-                if sink_toks > 0:
-                    for _blk_cache in pipe.kv_cache1:
-                        if int(_blk_cache["local_end_index"].item()) >= sink_toks:
-                            _blk_cache["k"][:, :sink_toks] = svd_rank1_sink_release(
-                                _blk_cache["k"][:, :sink_toks], alpha=self.cfg.svd_bg_sink_alpha
-                            )
 
             if seg_idx > 0 and switch_mode == "camera_cut" and self.cfg.enable_adaptive_switch:
                 core_m = _unwrap_wan_model(pipe.generator.model)
@@ -628,6 +637,7 @@ class SelfForcingEntitySinkRunner:
                 )
                 self.bank.capture_clean_pass = False
                 self.bank.clear_pending_captures()
+                self.bank.finish_block()
 
                 current_start_frame += cur_num_frames
                 local_span = max(1, self.cfg.local_attn_size - self.cfg.sink_frames)

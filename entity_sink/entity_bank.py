@@ -9,6 +9,13 @@ import torch
 import torch.nn.functional as F
 
 from .config import EntitySinkConfig
+from .looped_readiness import (
+    advect_map_2d,
+    compute_prompt_diff_weights,
+    compute_soft_centroid_2d,
+    looped_grn_propagate,
+    normalize_map_01,
+)
 from .rope_ragged import compute_spatial_box, remap_spatial_indices
 from .text_entities import (
     NounSpan,
@@ -44,55 +51,29 @@ class NewbornCandidate:
     pending_spatial_idx: Optional[torch.Tensor] = None
     pending_target_m: int = 0
     pending_pool_scores: Optional[torch.Tensor] = None
+    fg_focus: float = 1.0
     promoted_entity_id: Optional[int] = None
 
 
-def svd_rank1_sink_release(k_sink_raw: torch.Tensor, alpha: float) -> torch.Tensor:
-    """Exact batched Eckart-Young Rank-1 sink preservation + residual attenuation (zero loops).
+def compute_ridge_leverage_scores(k_pool: torch.Tensor) -> torch.Tensor:
+    """Return mean per-head ridge leverage for pre-RoPE keys [tokens, heads, dim].
 
-    Computes the exact top-1 right singular vector `v1` per head from the batched `[B*H, D, D]`
-    Gram matrix `K^T K` via `torch.linalg.eigh` (Compactor / KQ-SVD Gram formulation):
-        K_1 = (K v_1) v_1^T,    K_rel = K_1 + alpha * (K - K_1)
-
-    Args:
-        k_sink_raw: Pre-RoPE sink keys of shape `[B, L_sink, H, D]`.
-        alpha: Attenuation factor in `[0.0, 1.0]` for rank >= 2 background components.
+    Set each head's ridge to the mean eigenvalue of its centered Gram matrix.
+    Normalizing by the ridge before the solve makes the scores invariant to
+    uniform feature scaling. A constant head contributes zero.
     """
-    if alpha >= 1.0 or k_sink_raw.numel() == 0 or k_sink_raw.shape[1] < 2:
-        return k_sink_raw
-    orig_dtype = k_sink_raw.dtype
-    b, l_sink, h, d = k_sink_raw.shape
-    k_flat = k_sink_raw.permute(0, 2, 1, 3).reshape(b * h, l_sink, d).float()
-    # Batched Gram matrix [B*H, D, D] + small diagonal stabilizer
-    gram = torch.bmm(k_flat.transpose(1, 2), k_flat)
-    gram.diagonal(dim1=-2, dim2=-1).add_(1e-6)
-    _, evecs = torch.linalg.eigh(gram)  # ascending eigenvalues -> last column is exact v_1
-    v1 = evecs[:, :, -1:]  # [B*H, D, 1]
-    k_rank1 = torch.bmm(torch.bmm(k_flat, v1), v1.transpose(1, 2))  # exact sigma_1 * u_1 * v_1^T
-    out = (k_rank1 + float(alpha) * (k_flat - k_rank1)).reshape(b, h, l_sink, d).permute(0, 2, 1, 3).contiguous()
-    return out.to(dtype=orig_dtype)
-
-
-def compute_exact_per_head_leverage_scores(
-    k_pool: torch.Tensor,
-    regularizer: float = 5e-3,
-) -> torch.Tensor:
-    """Parameter-free exact per-head ridge leverage scores (Compactor, arXiv:2507.08143, Eq. 2).
-
-    Given pre-RoPE candidate keys `k_pool` of shape `[N, H, D]`:
-      1. Mean-center each head along the token axis.
-      2. Form batched Gram matrix `G = K^T K + reg * I` of shape `[H, D, D]`.
-      3. Compute exact ridge leverage scores `ell_p = mean_h (K_h G_h^{-1} K_h^T)_{p,p}` via `eigh`.
-    Zero rank or weighting hyperparameters required.
-    """
-    x = k_pool.permute(1, 0, 2).float()  # [H, N, D]
-    x = x - x.mean(dim=1, keepdim=True)
-    gram = torch.bmm(x.transpose(1, 2), x)  # [H, D, D]
-    gram.diagonal(dim1=-2, dim2=-1).add_(regularizer)
-    evals, evecs = torch.linalg.eigh(gram)
-    inv_sqrt = evecs * evals.clamp_min(1e-6).rsqrt().unsqueeze(1)  # [H, D, D]
-    u = torch.bmm(x, inv_sqrt)  # [H, N, D]
-    return (u * u).sum(dim=-1).clamp_min(0.0).mean(dim=0)  # [N]
+    keys = k_pool.permute(1, 0, 2).float()
+    keys = keys - keys.mean(dim=1, keepdim=True)
+    gram = keys.transpose(1, 2) @ keys
+    ridge = gram.diagonal(dim1=-2, dim2=-1).mean(dim=-1)
+    scale = torch.where(ridge > 0, ridge, torch.ones_like(ridge))
+    gram = gram / scale[:, None, None]
+    gram.diagonal(dim1=-2, dim2=-1).add_(1)
+    lower = torch.linalg.cholesky(gram)
+    whitened = torch.linalg.solve_triangular(
+        lower, keys.transpose(1, 2) / scale.sqrt()[:, None, None], upper=False
+    )
+    return whitened.square().sum(dim=1).mean(dim=0)
 
 
 @dataclass
@@ -125,6 +106,7 @@ class EntityRecord:
     views: List[EntityView] = field(default_factory=list)
     target_box: Optional[Tuple[int, int, int, int]] = None
     mirror_x: bool = False
+    fg_focus: float = 1.0
 
     def __post_init__(self) -> None:
         if self.src_box is None and self.spatial_idx is not None and self.spatial_idx.numel() > 0:
@@ -169,6 +151,22 @@ class EntityBank:
         self.current_switch_mode: str = "continuous"
         self.current_shot_plan: Optional[Dict[str, Any]] = None
         self._probe_maps: Dict[int, torch.Tensor] = {}
+        self._all_probe_maps: Dict[int, torch.Tensor] = {}
+        self._noise_ca_maps: Dict[int, torch.Tensor] = {}
+
+        # Looped ConvNeXt-GRN Spatial Readiness state
+        self.last_ca_block_mean: Optional[torch.Tensor] = None       # [F, 1560, L_valid]
+        self.last_patch_features: Optional[torch.Tensor] = None      # [1560, D] pre-RoPE contour affinity features
+        self._prev_fg_centroid: Optional[Tuple[float, float]] = None
+        self._prev_fg_vel: Tuple[float, float] = (0.0, 0.0)
+        self._advected_motion_seed: Optional[torch.Tensor] = None    # [1560] predictive motion corridor
+        self._switch_pred_seed: Optional[torch.Tensor] = None        # [1560] switch readiness seed
+        self._switch_live_seed: Optional[torch.Tensor] = None        # [1560] fused with t=1000 new-prompt CA
+        self._switch_w_new_cur: Optional[torch.Tensor] = None        # [L_cur] novelty weights at switch
+        self._switch_rho: float = 0.0
+        self.last_switch_frame: int = -1
+        self.readiness_blocks_remaining: int = 0
+        self._cached_evict_masks: Dict[int, torch.Tensor] = {}
 
         self.candidates: List[NewbornCandidate] = []
         self.entities: Dict[int, EntityRecord] = {}
@@ -187,8 +185,13 @@ class EntityBank:
             "max_dormant_tokens": 0,
             "probe_blocks_recorded": 0,
             "clean_captures_recorded": 0,
+            "leverage_reranks": 0,
+            "leverage_pool_tokens": 0,
+            "leverage_selected_tokens": 0,
+            "switch_latent_frames": [],
             "entity_inject_calls": 0,
             "max_entity_tokens_injected": 0,
+            "looped_readiness_switches": [],
             "segments": [],
             "events": [],
         }
@@ -406,6 +409,8 @@ class EntityBank:
             self.current_switch_mode, prompt_cos_sim = self.classify_switch_mode(
                 prev_embeds_cpu, embeds_cpu, self.prev_active_ids, self.active_ids, shot_plan=shot_plan
             )
+            if self.cfg.use_looped_readiness and prev_embeds_cpu is not None:
+                self._prepare_looped_switch_readiness(segment_idx, prev_embeds_cpu, embeds_cpu)
             if self.telemetry["segments"]:
                 seg_log = self.telemetry["segments"][-1]
                 seg_log["active_entities"] = [(eid, self.entities[eid].name, self.entities[eid].quota) for eid in self.active_ids]
@@ -416,12 +421,17 @@ class EntityBank:
                 seg_log["prompt_cos_sim"] = prompt_cos_sim
         else:
             self.current_switch_mode = "continuous"
+            self.last_switch_frame = -1
+            self.readiness_blocks_remaining = 0
+            self._cached_evict_masks.clear()
             self.apply_shot_plan_layout(shot_plan)
 
         self.current_segment_idx = segment_idx
         self.current_valid_len = valid_len
         self.candidates = []
         self._probe_maps = {}
+        self._all_probe_maps = {}
+        self._noise_ca_maps = {}
 
         spans = extract_noun_chunks(cleaned, self.cfg.boilerplate_nouns)
         span_tokens = align_spans_to_umt5_tokens(cleaned, spans, tokenizer_wrapper)
@@ -477,13 +487,161 @@ class EntityBank:
 
     def record_cross_attn(self, block_idx: int, centered_attn: torch.Tensor) -> None:
         """Store head-averaged spatially centered cross-attn `[B, F*frame_seqlen, L_valid]`."""
-        if not self.probe_active or not self.candidates:
+        if not self.probe_active:
             return
-        self._probe_maps[block_idx] = centered_attn[0].detach().float().cpu()
+        ca_cpu = centered_attn[0].detach().float().cpu()
+        if self.cfg.use_looped_readiness:
+            self._all_probe_maps[block_idx] = ca_cpu
+        if not self.candidates:
+            return
+        self._probe_maps[block_idx] = ca_cpu
         self.telemetry["probe_blocks_recorded"] = int(self.telemetry["probe_blocks_recorded"]) + 1
+
+    def should_tap_noise_cross_attn(self) -> bool:
+        """Return True at noise step `t = 1000` (`step_idx == 0`) on post-switch readiness blocks."""
+        return (
+            self.cfg.use_looped_readiness
+            and self.readiness_blocks_remaining > 0
+            and self.current_step_idx == 0
+            and (not self.capture_clean_pass)
+            and (not self.in_recache_pass)
+            and self._switch_w_new_cur is not None
+        )
+
+    def record_noise_level_cross_attn(self, block_idx: int, centered_attn: torch.Tensor) -> None:
+        """Tap live `t = 1000` cross-attention onto new-prompt tokens to locate new objects/actions at noise level."""
+        if not self.should_tap_noise_cross_attn():
+            return
+        fs = self.cfg.frame_seqlen
+        ca0 = centered_attn[0].detach().float().cpu()
+        n_f = ca0.shape[0] // fs
+        if n_f * fs != ca0.shape[0]:
+            return
+        self._noise_ca_maps[block_idx] = ca0.view(n_f, fs, -1).mean(dim=0)  # [1560, L_valid]
+        # Once mid-probe layer 14 arrives, fuse live noise-level placement into the readiness seed
+        mid_trigger = self.cfg.probe_layers[len(self.cfg.probe_layers) // 2] if self.cfg.probe_layers else block_idx
+        if block_idx == mid_trigger and self._noise_ca_maps and self._switch_w_new_cur is not None:
+            ca_mean = torch.stack(list(self._noise_ca_maps.values()), dim=0).mean(dim=0)
+            l_eff = min(ca_mean.shape[1], self._switch_w_new_cur.numel())
+            new_map = torch.matmul(F.relu(ca_mean[:, :l_eff]), self._switch_w_new_cur[:l_eff])
+            new_norm = normalize_map_01(new_map.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(-1)
+            base_seed = self._switch_pred_seed if self._switch_pred_seed is not None else torch.zeros_like(new_norm)
+            self._switch_live_seed = torch.maximum(base_seed, 0.90 * new_norm)
+            self._cached_evict_masks.pop(0, None)
+            self._cached_evict_masks.pop(1, None)
+
+    def _prepare_looped_switch_readiness(
+        self,
+        segment_idx: int,
+        prev_embeds_cpu: torch.Tensor,
+        cur_embeds_cpu: torch.Tensor,
+    ) -> None:
+        w_sh, w_sup, w_new, rho = compute_prompt_diff_weights(prev_embeds_cpu, cur_embeds_cpu)
+        fs = self.cfg.frame_seqlen
+        seed = torch.zeros(fs, dtype=torch.float32)
+        if self.last_ca_block_mean is not None:
+            a_pos = F.relu(self.last_ca_block_mean.float()).mean(dim=0)  # [1560, L_prev]
+            l_eff = min(a_pos.shape[1], w_sup.numel())
+            sup_map = torch.matmul(a_pos[:, :l_eff], w_sup[:l_eff])
+            sh_map = torch.matmul(a_pos[:, :l_eff], w_sh[:l_eff])
+            conflict = F.relu(sup_map - 0.55 * sh_map)
+            seed = normalize_map_01(conflict.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(-1)
+        if self._advected_motion_seed is not None and self._advected_motion_seed.numel() == fs:
+            seed = torch.maximum(seed, 0.80 * self._advected_motion_seed)
+
+        self._switch_pred_seed = seed
+        self._switch_live_seed = seed
+        self._switch_w_new_cur = w_new
+        self._switch_rho = rho
+        self.readiness_blocks_remaining = int(self.cfg.looped_switch_blocks)
+        self._cached_evict_masks.clear()
+        self._noise_ca_maps.clear()
+
+        p0 = max(0.35, min(0.80, 0.35 + 0.90 * rho))
+        self.telemetry["looped_readiness_switches"].append({
+            "segment": segment_idx,
+            "rho": round(rho, 4),
+            "evict_frac_t1000": round(p0, 4),
+            "evict_frac_t750": round(0.75 * p0, 4),
+            "vel_yx": (round(self._prev_fg_vel[0], 3), round(self._prev_fg_vel[1], 3)),
+        })
+
+    def note_switch_frame(self, switch_latent_frame: int) -> None:
+        """Record the exact latent frame index of the latest prompt switch."""
+        self.last_switch_frame = int(switch_latent_frame)
+        self.telemetry["switch_latent_frames"].append(int(switch_latent_frame))
+
+    def get_looped_local_evict_mask(self, device: torch.device) -> Optional[torch.Tensor]:
+        """Return `[1560]` boolean mask (`True` = evict active readiness patch from historical `K_local`).
+
+        Uses Looped ConvNeXt noise-scheduled loop depth `r(t) = (5, 3, 0, 0)`:
+        - `step_idx == 0` (`t = 1000`): 5 recurrent passes (`31x31` reach), evicts top `p0` active patches.
+        - `step_idx == 1` (`t = 750`):  3 recurrent passes (`19x19` reach), evicts top `0.75 * p0` active patches.
+        - `step_idx >= 2` (`t in {500, 250}` or clean `t = 0`): returns `None` (no `K_local` eviction).
+        """
+        if (
+            not self.cfg.use_looped_readiness
+            or self.readiness_blocks_remaining <= 0
+            or self.capture_clean_pass
+            or self.in_recache_pass
+            or self.current_step_idx not in (0, 1)
+        ):
+            return None
+
+        step_i = int(self.current_step_idx)
+        if step_i not in self._cached_evict_masks:
+            fs = self.cfg.frame_seqlen
+            seed = self._switch_live_seed if self._switch_live_seed is not None else self._switch_pred_seed
+            if seed is None or float(seed.max().item()) <= 1e-6:
+                return None
+            num_passes = 5 if step_i == 0 else 3
+            ready_map = looped_grn_propagate(
+                seed,
+                num_passes=num_passes,
+                patch_features=self.last_patch_features,
+                grid_h=self.cfg.grid_h,
+                grid_w=self.cfg.grid_w,
+            )
+            p0 = max(0.35, min(0.80, 0.35 + 0.90 * self._switch_rho))
+            p_step = p0 if step_i == 0 else (0.75 * p0)
+            n_drop = max(1, min(fs - self.cfg.m_min, int(round(p_step * fs))))
+            evict_cpu = torch.zeros(fs, dtype=torch.bool)
+            top_drop = torch.topk(ready_map, k=n_drop, dim=-1).indices
+            evict_cpu[top_drop] = True
+            self._cached_evict_masks[step_i] = evict_cpu
+        return self._cached_evict_masks[step_i].to(device=device)
+
+    def finish_block(self) -> None:
+        """Advance block-level Looped Spatial Readiness state after the clean `t = 0` commit pass."""
+        self._noise_ca_maps.clear()
+        self._cached_evict_masks.clear()
+        if self.readiness_blocks_remaining > 0:
+            self.readiness_blocks_remaining -= 1
 
     def finalize_block_probe(self, num_frames: int, block_start_frame: int = 0) -> None:
         """Evaluate probe layers across the block using fixed top-M_min frame score & adaptive foreground mask."""
+        fs = self.cfg.frame_seqlen
+        if self.cfg.use_looped_readiness and self._all_probe_maps:
+            all_stacked = torch.stack(list(self._all_probe_maps.values()), dim=0).mean(dim=0)
+            self._all_probe_maps.clear()
+            if all_stacked.shape[0] == num_frames * fs:
+                self.last_ca_block_mean = all_stacked.view(num_frames, fs, -1)
+                fg_energy = F.relu(self.last_ca_block_mean[-1]).amax(dim=-1)  # [1560]
+                fg_looped = looped_grn_propagate(
+                    fg_energy,
+                    num_passes=3,
+                    patch_features=self.last_patch_features,
+                    grid_h=self.cfg.grid_h,
+                    grid_w=self.cfg.grid_w,
+                )
+                cy, cx = compute_soft_centroid_2d(fg_looped, self.cfg.grid_h, self.cfg.grid_w)
+                if self._prev_fg_centroid is not None:
+                    self._prev_fg_vel = (cy - self._prev_fg_centroid[0], cx - self._prev_fg_centroid[1])
+                self._prev_fg_centroid = (cy, cx)
+                self._advected_motion_seed = advect_map_2d(
+                    fg_looped, self._prev_fg_vel, self.cfg.grid_h, self.cfg.grid_w
+                )
+
         if not self._probe_maps or not self.candidates:
             self._probe_maps.clear()
             return
@@ -536,13 +694,31 @@ class EntityBank:
                     )
             if best_f_score > cand.best_score:
                 m_mask = m_cur
+                score_for_select = f_scores_cur
+                if self.cfg.use_looped_readiness:
+                    contour_map = looped_grn_propagate(
+                        F.relu(f_scores_cur),
+                        num_passes=5,
+                        patch_features=self.last_patch_features,
+                        grid_h=self.cfg.grid_h,
+                        grid_w=self.cfg.grid_w,
+                    ).to(device=f_scores_cur.device, dtype=f_scores_cur.dtype)
+                    ca_z = (f_scores_cur - f_scores_cur.mean()) / (f_scores_cur.std() + 1e-6)
+                    ct_z = (contour_map - contour_map.mean()) / (contour_map.std() + 1e-6)
+                    score_for_select = ca_z + ct_z
+                    cm2d = contour_map.float().view(self.cfg.grid_h, self.cfg.grid_w)
+                    if self.cfg.grid_h > 2 and self.cfg.grid_w > 2:
+                        inter_mean = float(cm2d[1:-1, 1:-1].mean().item())
+                        border_vals = torch.cat([cm2d[0, :], cm2d[-1, :], cm2d[1:-1, 0], cm2d[1:-1, -1]])
+                        perim_ratio = float(border_vals.mean().item()) / (inter_mean + 1e-6)
+                        cand.fg_focus = float(1.0 / (1.0 + 0.35 * perim_ratio))
                 if self.cfg.use_svd_leverage_selection:
-                    pool_k = min(fs, max(m_mask, int(m_mask * 2)))
-                    top_vals, top_idx = torch.topk(f_scores_cur, k=pool_k, dim=-1)
+                    pool_k = min(fs, max(m_mask, m_mask * 2))
+                    top_vals, top_idx = torch.topk(score_for_select, k=pool_k, dim=-1)
                     cand.pending_target_m = m_mask
                     cand.pending_pool_scores = top_vals.detach().float().cpu()
                 else:
-                    _, top_idx = torch.topk(f_scores_cur, k=m_mask, dim=-1)
+                    _, top_idx = torch.topk(score_for_select, k=m_mask, dim=-1)
                     cand.pending_target_m = m_mask
                     cand.pending_pool_scores = None
 
@@ -559,10 +735,16 @@ class EntityBank:
         v: torch.Tensor,
     ) -> None:
         """Slice pre-RoPE `(k, v)` on the clean pass (`t = 0`), overwriting previous capture & live bank copy."""
-        if not self.capture_clean_pass or not self.candidates:
+        if not self.capture_clean_pass:
             return
-
         fs = self.cfg.frame_seqlen
+        mid_feat_blk = min(15, max(0, self.num_blocks - 1))
+        if self.cfg.use_looped_readiness and block_idx == mid_feat_blk and k_unroped.shape[1] >= fs:
+            # Record normalized head-averaged pre-RoPE patch features [1560, D] of latest clean frame
+            k_last = F.normalize(k_unroped[0, -fs:].detach().float(), dim=-1).mean(dim=1)
+            self.last_patch_features = F.normalize(k_last, dim=-1).cpu()
+        if not self.candidates:
+            return
         for cand in self.candidates:
             if not cand.pending_capture or cand.pending_spatial_idx is None:
                 continue
@@ -575,8 +757,8 @@ class EntityBank:
                 and int(s_idx.numel()) > cand.pending_target_m
             ):
                 k_pool = k_unroped[0, f_off : f_off + fs][s_idx].detach()
-                lev = compute_exact_per_head_leverage_scores(k_pool)
-                # Parameter-free equal z-score sum: z(cross_attn) + z(ridge_leverage)
+                lev = compute_ridge_leverage_scores(k_pool)
+                # Give the standardized attention and leverage scores equal weight.
                 lev_z = (lev - lev.mean()) / (lev.std() + 1e-6)
                 if cand.pending_pool_scores is not None and int(cand.pending_pool_scores.numel()) == int(s_idx.numel()):
                     ca = cand.pending_pool_scores.to(device=lev.device, dtype=lev.dtype)
@@ -585,6 +767,9 @@ class EntityBank:
                 ca_z = (ca - ca.mean()) / (ca.std() + 1e-6)
                 combined = ca_z + lev_z
                 _, keep_pos = torch.topk(combined, k=cand.pending_target_m, dim=-1)
+                self.telemetry["leverage_reranks"] += 1
+                self.telemetry["leverage_pool_tokens"] += s_idx.numel()
+                self.telemetry["leverage_selected_tokens"] += keep_pos.numel()
                 s_idx = s_idx[keep_pos]
                 cand.pending_spatial_idx = s_idx.to(torch.int16).cpu()
                 cand.pending_pool_scores = None
@@ -672,6 +857,7 @@ class EntityBank:
                     number=cand.number,
                     gender_hint=cand.gender_hint,
                     src_box=compute_spatial_box(cand.best_spatial_idx, self.cfg.grid_h, self.cfg.grid_w),
+                    fg_focus=cand.fg_focus,
                 )
                 self.entities[eid] = rec
                 cand.promoted_entity_id = eid
@@ -693,7 +879,10 @@ class EntityBank:
                     "tokens": rec.stored_tokens,
                 })
         if promoted_any and self.active_ids:
-            rel_scores = {eid: 1.0 for eid in self.active_ids}
+            rel_scores = {
+                eid: ((0.85 + 0.15 * self.entities[eid].fg_focus) if self.cfg.use_looped_readiness else 1.0)
+                for eid in self.active_ids
+            }
             last_seg_map = {eid: self.entities[eid].last_active_segment for eid in self.active_ids}
             max_tok_map = {eid: self.entities[eid].stored_tokens for eid in self.active_ids}
             alloc, demoted = allocate_bounded_quotas(
@@ -800,7 +989,8 @@ class EntityBank:
             s_e = r_e and shot_allowed
 
             if s_e:
-                rel_scores[eid] = omega_bar
+                eff_rel = omega_bar * (0.85 + 0.15 * rec.fg_focus) if self.cfg.use_looped_readiness else omega_bar
+                rel_scores[eid] = eff_rel
                 shot_ids.append(eid)
             else:
                 dormant_ids.append(eid)
@@ -826,16 +1016,27 @@ class EntityBank:
                 rec.last_active_segment = segment_idx
 
         all_dorm = dormant_ids + overflow_demoted
-        for eid in all_dorm:
-            rec = self.entities[eid]
-            rec.status = "dormant"
-            rec.quota = 0
-
-        if defer_eviction:
-            self.dormant_ids = all_dorm
-            dorm_tok_total = sum(self.entities[eid].stored_tokens for eid in all_dorm)
+        if self.cfg.active_only_no_dormant:
+            for eid in all_dorm:
+                rec = self.entities[eid]
+                rec.status = "evicted"
+                rec.quota = 0
+                rec.k_blocks.clear()
+                rec.v_blocks.clear()
+                rec.views.clear()
+            self.dormant_ids = []
+            dorm_tok_total = 0
         else:
-            dorm_tok_total = self._enforce_dormant_budget(segment_idx)
+            for eid in all_dorm:
+                rec = self.entities[eid]
+                rec.status = "dormant"
+                rec.quota = 0
+
+            if defer_eviction:
+                self.dormant_ids = all_dorm
+                dorm_tok_total = sum(self.entities[eid].stored_tokens for eid in all_dorm)
+            else:
+                dorm_tok_total = self._enforce_dormant_budget(segment_idx)
 
         # Optional P1 sink read-time masking index computation
         if self.cfg.use_p1_sink_masking and self.p1_sink_entities:

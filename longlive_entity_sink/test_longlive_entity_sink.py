@@ -10,11 +10,8 @@ import torch
 import torch.nn as nn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CODE_ROOT = os.path.dirname(HERE)
-ES_PARENT = CODE_ROOT if os.path.isdir(os.path.join(CODE_ROOT, "entity_sink")) else os.path.join(CODE_ROOT, "anchor_forcing_entity_sink")
-for _p in (HERE, ES_PARENT):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 from entity_sink.config import EntitySinkConfig
 from entity_sink.entity_bank import EntityBank, EntityRecord, EntityView
@@ -296,6 +293,104 @@ class TestLongLiveEntitySink(unittest.TestCase):
         cfg.force_camera_cut_on_switch = True
         self.assertEqual(bank.classify_switch_mode(e_same_a, e_same_b, [1], [1])[0], "camera_cut")
 
+        detach_longlive_entity_sink(model)
+
+    def test_looped_readiness_longlive_two_block_pre_switch_window(self) -> None:
+        gh, gw = 10, 12
+        fs = gh * gw
+        cfg = EntitySinkConfig.looped_readiness_default(
+            c_max=12 * fs,
+            frame_seqlen=fs,
+            grid_h=gh,
+            grid_w=gw,
+            sink_frames=3,
+            local_attn_size=12,
+            rope_max_frames=21,
+            b_ent=40,
+            m_min=10,
+            m_max=30,
+            probe_layers=(0,),
+        )
+        captured_k_lens = []
+        def _spy_attn(q, k, v):
+            captured_k_lens.append(int(k.shape[1]))
+            return _mock_attn(q, k, v)
+
+        class _MockHF:
+            is_fast = True
+            def __call__(self, texts, **kwargs):
+                text = texts[0] if isinstance(texts, list) else texts
+                words = text.split()
+                offs = []
+                pos = 0
+                for w in words:
+                    i = text.find(w, pos)
+                    offs.append((i, i + len(w)))
+                    pos = i + len(w)
+                offs.append((0, 0))
+                return {"input_ids": [list(range(len(offs)))], "offset_mapping": [offs]}
+        tok_wrap = type("TW", (), {"tokenizer": _MockHF()})()
+
+        model = _MockModel(num_blocks=2, frame_seqlen=fs)
+        for blk in model.blocks:
+            blk.self_attn.sink_size = 3
+            blk.self_attn.local_attn_size = 12
+            blk.self_attn.max_attention_size = 12 * fs
+        bank = EntityBank(cfg, num_blocks=2)
+        attach_longlive_entity_sink(model, bank, _spy_attn, _mock_causal_rope)
+
+        p0 = "A street artist paints a colorful mural on a brick wall"
+        emb0 = torch.randn(1, 11, 16)
+        bank.begin_segment(0, p0, emb0, 11, tok_wrap)
+        bank.current_step_idx = 2
+        bank.probe_active = True
+        bank.record_cross_attn(0, torch.randn(1, 3 * fs, 11))
+        bank.finalize_block_probe(3, block_start_frame=9)
+
+        freqs = torch.polar(torch.ones(128, 4, dtype=torch.float64), torch.zeros(128, 4, dtype=torch.float64))
+        kv_cache = {
+            "k": torch.randn(1, 12 * fs, 2, 8),
+            "v": torch.randn(1, 12 * fs, 2, 8),
+            "global_end_index": torch.tensor([12 * fs]),
+            "local_end_index": torch.tensor([12 * fs]),
+        }
+        x3 = torch.randn(1, 3 * fs, 16)
+        grid_sizes = torch.tensor([[3, gh, gw]])
+
+        bank.probe_active = False
+        bank.capture_clean_pass = True
+        model.blocks[1].self_attn(x3, None, grid_sizes, freqs, None, kv_cache=kv_cache, current_start=9 * fs)
+        bank.capture_clean_pass = False
+        bank.clear_pending_captures()
+        bank.finish_block()
+
+        # Switch at frame 12: 9-frame rolling window initially holds 6 pre-switch frames (6..11) + 3 new (12..14)
+        bank.note_switch_frame(12)
+        p1 = "The street artist shows a small child holding a red balloon how to paint"
+        emb1 = torch.randn(1, 14, 16)
+        bank.begin_segment(1, p1, emb1, 14, tok_wrap)
+        self.assertEqual(bank.dormant_ids, [])
+
+        bank.current_step_idx = 0
+        model.blocks[0].cross_attn(x3, torch.randn(1, 14, 16), None)
+        n_drop = int(bank.get_looped_local_evict_mask(torch.device("cpu")).sum().item())
+
+        # Block 0 after switch (frame 12..14): 6 pre-switch frames evicted
+        captured_k_lens.clear()
+        out0, _ = model.blocks[0].self_attn(x3, None, grid_sizes, freqs, None, kv_cache=kv_cache, current_start=12 * fs)
+        self.assertTrue(torch.isfinite(out0).all())
+        self.assertEqual(captured_k_lens[-1], 12 * fs - 6 * n_drop)
+        kv_cache["global_end_index"].fill_(15 * fs)
+        bank.finish_block()
+
+        # Block 1 after switch (frame 15..17): ONLY 3 remaining pre-switch frames (9..11) evicted; frames 12..14 protected!
+        bank.current_step_idx = 0
+        n_drop_b1 = int(bank.get_looped_local_evict_mask(torch.device("cpu")).sum().item())
+        captured_k_lens.clear()
+        out1, _ = model.blocks[0].self_attn(x3, None, grid_sizes, freqs, None, kv_cache=kv_cache, current_start=15 * fs)
+        self.assertTrue(torch.isfinite(out1).all())
+        self.assertEqual(captured_k_lens[-1], 12 * fs - 3 * n_drop_b1)
+        self.assertLessEqual(bank.telemetry["max_active_kv_tokens"], 12 * fs)
         detach_longlive_entity_sink(model)
 
 
