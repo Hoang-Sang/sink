@@ -76,7 +76,9 @@ class EntitySinkConfig:
     # Looped ConvNeXt-GRN Spatial Readiness Field (no SVD, active-only without dormant sleep)
     use_looped_readiness: bool = False       # True => 7x7 feature-affinity looped propagation + GRN + surgical switch eviction
     active_only_no_dormant: bool = False     # True => active-only entity bank (do not park absent entities in dormant sleep)
-    looped_switch_blocks: int = 2            # Post-switch blocks applying noise-scheduled r(t)=(5,3,1,0) local eviction
+    looped_switch_blocks: int = 1            # Post-switch blocks applying noise-scheduled r(t)=(5,3,0,0) local eviction
+    readiness_preserve_recent_frames: int = 1  # Keep immediate bridge frame (tk-1) 100% intact in K_local for smooth motion
+    readiness_mask_sink_t1000: bool = True     # Mask conflicted foreground patches in K_sink at t=1000 only to stop Frame-0 snap-back
 
     # Extra tracking
     boilerplate_nouns: Tuple[str, ...] = field(default=(
@@ -111,6 +113,10 @@ class EntitySinkConfig:
             raise ValueError(f"mute_sink_before_step must be >= 0, got {self.mute_sink_before_step}")
         if self.looped_switch_blocks < 0:
             raise ValueError(f"looped_switch_blocks must be >= 0, got {self.looped_switch_blocks}")
+        if self.readiness_preserve_recent_frames < 0:
+            raise ValueError(
+                f"readiness_preserve_recent_frames must be >= 0, got {self.readiness_preserve_recent_frames}"
+            )
 
     @classmethod
     def spatial_default(cls, **overrides) -> "EntitySinkConfig":
@@ -138,7 +144,9 @@ class EntitySinkConfig:
             b_dorm=0,
             k_max_dormant=0,
             use_svd_leverage_selection=False,
-            looped_switch_blocks=2,
+            looped_switch_blocks=1,
+            readiness_preserve_recent_frames=1,
+            readiness_mask_sink_t1000=True,
         )
         defaults.update(overrides)
         return cls.spatial_default(**defaults)

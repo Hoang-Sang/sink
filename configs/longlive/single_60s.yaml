@@ -26,7 +26,7 @@ global_sink: true
 context_noise: 0
 seed: 42
 num_samples: 1
-vae_chunk_size: 120
+vae_chunk_size: 60
 
 # Checkpoints (LongLive base + LoRA rank-256)
 generator_ckpt: checkpoints/longlive_base.pt

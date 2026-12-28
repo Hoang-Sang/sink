@@ -25,7 +25,9 @@ entity_sink:
   entity_inject_from_step: 2
   entity_inject_clean_pass: false
   enable_adaptive_switch: true
-  looped_switch_blocks: 2
+  looped_switch_blocks: 1
+  readiness_preserve_recent_frames: 1
+  readiness_mask_sink_t1000: true
 
 # Inference
 data_path: prompts/interactive_benchmark.jsonl
@@ -37,7 +39,7 @@ recache_after_switch: true
 context_noise: 0
 seed: 6979
 num_samples: 1
-vae_chunk_size: 120
+vae_chunk_size: 60
 
 # Checkpoints (LongLive base + LoRA rank-256)
 generator_ckpt: checkpoints/longlive_base.pt

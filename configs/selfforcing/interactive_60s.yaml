@@ -27,9 +27,11 @@ entity_sink:
   entity_inject_from_step: 2
   entity_inject_clean_pass: false
   enable_adaptive_switch: true
-  force_camera_cut_on_switch: true
+  force_camera_cut_on_switch: false
   switch_bridge_frames: 3
-  looped_switch_blocks: 2
+  looped_switch_blocks: 1
+  readiness_preserve_recent_frames: 1
+  readiness_mask_sink_t1000: true
 
 # Inference
 data_path: prompts/interactive_benchmark.jsonl
@@ -41,7 +43,7 @@ recache_after_switch: false
 stabilize_background: false
 seed: 6979
 num_samples: 1
-vae_chunk_size: 120
+vae_chunk_size: 60
 
 # Checkpoint (SOTAMak1r/Infinite-Forcing EMA or gdhe17/Self-Forcing self_forcing_dmd.pt)
 generator_ckpt: checkpoints/ema_model.pt

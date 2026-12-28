@@ -334,14 +334,31 @@ class CausalWanSelfAttention(nn.Module):
         n_local_used = 0
         ent_slices_used: List[Tuple[int, int, Optional[Tuple[int, int, int, int]]]] = []
 
+        evict_mask_1f = entity_bank.get_looped_local_evict_mask(device=k.device)
+
         if n_sink_f > 0:
             k_sink_raw = temp_k[:, :planned_sink_used]
             v_sink = temp_v[:, :planned_sink_used]
             t_sink, s_sink = make_contiguous_frame_rope_indices(n_sink_f, 0, frame_seqlen, k.device)
-            k_sink = apply_ragged_3d_rope(
-                k_sink_raw[:, : t_sink.numel()], t_sink, s_sink, freqs, grid_w=entity_bank.cfg.grid_w
-            ).type_as(v)
+            k_sink_raw = k_sink_raw[:, : t_sink.numel()]
             v_sink = v_sink[:, : t_sink.numel()]
+            if (
+                evict_mask_1f is not None
+                and entity_bank.cfg.readiness_mask_sink_t1000
+                and entity_bank.current_step_idx == 0
+                and current_start_frame >= self.sink_size
+            ):
+                # Mask only the conflicted foreground hotspot in K_sink at t=1000 so static
+                # background/lighting stays anchored while preventing Frame-0 pose snap-back.
+                sink_keep = ~evict_mask_1f[s_sink]
+                if bool(sink_keep.any().item()):
+                    k_sink_raw = k_sink_raw[:, sink_keep]
+                    v_sink = v_sink[:, sink_keep]
+                    t_sink = t_sink[sink_keep]
+                    s_sink = s_sink[sink_keep]
+            k_sink = apply_ragged_3d_rope(
+                k_sink_raw, t_sink, s_sink, freqs, grid_w=entity_bank.cfg.grid_w
+            ).type_as(v)
             parts_k.append(k_sink)
             parts_v.append(v_sink)
             n_sink_used = int(k_sink.shape[1])
@@ -396,17 +413,19 @@ class CausalWanSelfAttention(nn.Module):
                 min_temporal_frame=local_base_frame,
             )
 
-            # Surgical Looped ConvNeXt-GRN pre-switch eviction inside K_local history
-            evict_mask_1f = entity_bank.get_looped_local_evict_mask(device=k.device)
+            # Surgical Looped ConvNeXt-GRN pre-switch eviction inside OLDER K_local history,
+            # strictly preserving the immediate pre-switch bridge frame(s) (tk-1) 100% intact.
             if evict_mask_1f is not None and take_local > num_new_tokens:
                 if entity_bank.last_switch_frame > 0:
                     post_sw_toks = max(0, current_start_frame - entity_bank.last_switch_frame) * frame_seqlen
                     pre_sw_len = max(0, take_local - (num_new_tokens + post_sw_toks))
                 else:
                     pre_sw_len = take_local - num_new_tokens
-                if pre_sw_len > 0:
-                    hist_keep = ~evict_mask_1f[s_loc[:pre_sw_len]]
-                    tail_keep = torch.ones(take_local - pre_sw_len, dtype=torch.bool, device=k.device)
+                preserve_toks = max(0, int(entity_bank.cfg.readiness_preserve_recent_frames)) * frame_seqlen
+                evict_prefix_len = max(0, pre_sw_len - preserve_toks)
+                if evict_prefix_len > 0:
+                    hist_keep = ~evict_mask_1f[s_loc[:evict_prefix_len]]
+                    tail_keep = torch.ones(take_local - evict_prefix_len, dtype=torch.bool, device=k.device)
                     full_keep = torch.cat([hist_keep, tail_keep], dim=0)
                     if bool(full_keep.any().item()):
                         k_loc_raw = k_loc_raw[:, full_keep]

@@ -20,7 +20,8 @@ from inference import _build_entity_config, _to_attr, load_yaml_config
 from pipeline import InteractiveCausalInferencePipeline, build_block_schedule, flush_local_kv_cache
 from utils.checkpoint import unwrap_wan_model
 from utils.scheduler import FlowMatchScheduler
-from wan.modules.causal_model import CausalWanModel
+from utils.wan_wrapper import WanVAEWrapper
+from wan.modules.causal_model import CausalWanModel, CausalWanSelfAttention
 
 
 class _TinyGeneratorWrapper(nn.Module):
@@ -232,6 +233,7 @@ class TestUnifiedPipeline(unittest.TestCase):
     def test_yaml_configs_load_cleanly(self) -> None:
         for rel in (
             "configs/selfforcing/interactive_60s.yaml",
+            "configs/selfforcing/dmd_60s.yaml",
             "configs/selfforcing/single_60s.yaml",
             "configs/longlive/interactive_60s.yaml",
             "configs/longlive/single_60s.yaml",
@@ -239,11 +241,149 @@ class TestUnifiedPipeline(unittest.TestCase):
             cfg = load_yaml_config(str(ROOT / rel))
             self.assertIn(cfg.backbone, ("selfforcing", "longlive"))
             self.assertEqual(len(cfg.denoising_step_list), 4)
+            self.assertEqual(int(cfg.vae_chunk_size), 60)
             if cfg.mode == "interactive":
                 es_lr = _build_entity_config(cfg, "looped_readiness")
                 self.assertIsNotNone(es_lr)
                 self.assertTrue(es_lr.use_looped_readiness)
+                self.assertFalse(es_lr.force_camera_cut_on_switch)
+                self.assertEqual(es_lr.readiness_preserve_recent_frames, 1)
+                self.assertTrue(es_lr.readiness_mask_sink_t1000)
+                self.assertEqual(es_lr.looped_switch_blocks, 1)
                 self.assertIsNone(_build_entity_config(cfg, "stock"))
+
+    def test_seamless_chunked_vae_decode_no_mid_reset(self) -> None:
+        """Chunked decode_to_pixel must preserve causal 3D-VAE cache across chunks (exact 1+4*(T-1) frames)."""
+
+        class _CausalMockVAE(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dummy = nn.Parameter(torch.zeros(1))
+                self.clear_calls = 0
+                self._cache_state = None
+
+            def clear_cache(self):
+                self.clear_calls += 1
+                self._cache_state = None
+
+            def _step(self, z, scale):
+                # z: [1, C, T, H, W]; frame 0 with empty cache emits 1 frame, subsequent frames emit 4
+                outs = []
+                for i in range(z.shape[2]):
+                    cur = z[:, :3, i : i + 1]
+                    if self._cache_state is None:
+                        outs.append(cur)
+                        self._cache_state = cur
+                    else:
+                        # Linear temporal blend with previous latent frame proves causal continuity
+                        alphas = torch.tensor([0.25, 0.5, 0.75, 1.0], dtype=cur.dtype).view(1, 1, 4, 1, 1)
+                        outs.append(self._cache_state * (1.0 - alphas) + cur * alphas)
+                        self._cache_state = cur
+                return torch.cat(outs, dim=2)
+
+            def decode(self, z, scale):
+                self.clear_cache()
+                out = self._step(z, scale)
+                self.clear_cache()
+                return out
+
+            def cached_decode(self, z, scale):
+                return self._step(z, scale)
+
+        wrapper = WanVAEWrapper.__new__(WanVAEWrapper)
+        nn.Module.__init__(wrapper)
+        wrapper.mean = torch.zeros(16)
+        wrapper.std = torch.ones(16)
+        wrapper.model = _CausalMockVAE()
+
+        torch.manual_seed(7)
+        latent = torch.randn(1, 10, 16, 4, 4).clamp(-0.9, 0.9)
+        ref = wrapper.decode_to_pixel(latent, use_cache=False, chunk_size=10)
+        wrapper.model.clear_calls = 0
+        chunked = wrapper.decode_to_pixel(latent, use_cache=False, chunk_size=3)
+
+        self.assertEqual(ref.shape[1], 1 + 4 * (10 - 1))
+        self.assertEqual(chunked.shape[1], 1 + 4 * (10 - 1))
+        self.assertEqual(wrapper.model.clear_calls, 2)  # once before loop, once after loop (never mid-stream)
+        self.assertLess(float((ref - chunked).abs().max().item()), 1e-6)
+
+    def test_looped_readiness_preserves_bridge_frame_and_masks_sink_at_t1000(self) -> None:
+        """Immediate pre-switch frame tk-1 stays 100% intact; K_sink masks conflicted patches at t=1000 only."""
+        fs = 16
+        cfg = EntitySinkConfig.looped_readiness_default(
+            c_max=6 * fs,
+            frame_seqlen=fs,
+            grid_h=4,
+            grid_w=4,
+            sink_frames=1,
+            local_attn_size=6,
+            rope_max_frames=16,
+            rope_mode="relativistic",
+            b_ent=8,
+            m_min=2,
+            m_max=8,
+            probe_layers=(0,),
+        )
+        bank = EntityBank(cfg, num_blocks=1)
+        bank.reset()
+        bank._switch_rho = 0.5
+        self.assertGreaterEqual(bank._looped_evict_frac(0), 0.10)
+        self.assertLessEqual(bank._looped_evict_frac(0), 0.25)
+        self.assertAlmostEqual(bank._looped_evict_frac(1), 0.5 * bank._looped_evict_frac(0), places=6)
+
+        # Configure active switch readiness on switch frame 6
+        seed = torch.zeros(fs)
+        seed[5] = 1.0
+        seed[6] = 0.9
+        bank._switch_pred_seed = seed
+        bank._switch_live_seed = seed
+        bank.readiness_blocks_remaining = 1
+        bank.note_switch_frame(6)
+
+        # Verify exact active KV count at t=1000 (step_idx=0) vs t=750 (step_idx=1) vs t=500 (step_idx=2)
+        attn = CausalWanSelfAttention(dim=96, num_heads=2, local_attn_size=6, sink_size=1).eval()
+        attn.max_attention_size = 6 * fs
+        from tests.test_entity_sink import _make_wan_freqs
+
+        freqs = _make_wan_freqs(max_seq_len=32, head_dim=48)
+        kv_cache = {
+            "k": torch.randn(1, 6 * fs, 2, 48),
+            "v": torch.randn(1, 6 * fs, 2, 48),
+            "global_end_index": torch.tensor([6 * fs], dtype=torch.long),
+            "local_end_index": torch.tensor([6 * fs], dtype=torch.long),
+        }
+        q = torch.randn(1, 2 * fs, 2, 48)
+        k = torch.randn(1, 2 * fs, 2, 48)
+        v = torch.randn(1, 2 * fs, 2, 48)
+        grid_sizes = torch.tensor([[2, 4, 4]], dtype=torch.long)
+
+        # Step 0 (t=1000): 1 sink frame + 3 pre-switch local frames (f3, f4, f5) + 2 new frames (f6, f7).
+        # Bridge frame f5 (16 tokens) is 100% preserved; K_sink (1f) and older f3,f4 (2f) each drop n_drop0 tokens.
+        bank.current_step_idx = 0
+        m0 = bank.get_looped_local_evict_mask(torch.device("cpu"))
+        self.assertIsNotNone(m0)
+        n_drop0 = int(m0.sum().item())
+        bank.telemetry["max_active_kv_tokens"] = 0
+        attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank, block_idx=0)
+        expected_t1000 = (fs - n_drop0) + 2 * (fs - n_drop0) + fs + 2 * fs
+        self.assertEqual(bank.telemetry["max_active_kv_tokens"], expected_t1000)
+
+        # Step 1 (t=750): K_sink is 100% restored (16), bridge f5 is 100% preserved (16), older f3,f4 drop n_drop1.
+        bank.current_step_idx = 1
+        m1 = bank.get_looped_local_evict_mask(torch.device("cpu"))
+        self.assertIsNotNone(m1)
+        n_drop1 = int(m1.sum().item())
+        bank.telemetry["max_active_kv_tokens"] = 0
+        attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank, block_idx=0)
+        expected_t750 = fs + 2 * (fs - n_drop1) + fs + 2 * fs
+        self.assertEqual(bank.telemetry["max_active_kv_tokens"], expected_t750)
+
+        # Step 2 (t=500): zero eviction -> full 6*fs window
+        bank.current_step_idx = 2
+        self.assertIsNone(bank.get_looped_local_evict_mask(torch.device("cpu")))
+        bank.telemetry["max_active_kv_tokens"] = 0
+        attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank, block_idx=0)
+        self.assertEqual(bank.telemetry["max_active_kv_tokens"], 6 * fs)
 
     def test_block_schedule_validation(self) -> None:
         self.assertEqual(build_block_schedule(9, 3, independent_first_frame=False), [3, 3, 3])

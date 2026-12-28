@@ -557,14 +557,20 @@ class EntityBank:
         self._cached_evict_masks.clear()
         self._noise_ca_maps.clear()
 
-        p0 = max(0.35, min(0.80, 0.35 + 0.90 * rho))
+        p0 = self._looped_evict_frac(0)
+        p1 = self._looped_evict_frac(1)
         self.telemetry["looped_readiness_switches"].append({
             "segment": segment_idx,
             "rho": round(rho, 4),
             "evict_frac_t1000": round(p0, 4),
-            "evict_frac_t750": round(0.75 * p0, 4),
+            "evict_frac_t750": round(p1, 4),
             "vel_yx": (round(self._prev_fg_vel[0], 3), round(self._prev_fg_vel[1], 3)),
         })
+
+    def _looped_evict_frac(self, step_idx: int) -> float:
+        """Gentle surgical eviction ceiling (10-25% at t=1000, 5-12.5% at t=750) preserving switch continuity."""
+        p0 = max(0.10, min(0.25, 0.08 + 0.30 * self._switch_rho))
+        return p0 if step_idx == 0 else (0.50 * p0)
 
     def note_switch_frame(self, switch_latent_frame: int) -> None:
         """Record the exact latent frame index of the latest prompt switch."""
@@ -572,11 +578,11 @@ class EntityBank:
         self.telemetry["switch_latent_frames"].append(int(switch_latent_frame))
 
     def get_looped_local_evict_mask(self, device: torch.device) -> Optional[torch.Tensor]:
-        """Return `[1560]` boolean mask (`True` = evict active readiness patch from historical `K_local`).
+        """Return `[1560]` boolean mask (`True` = evict active readiness patch from older historical `K_local`).
 
         Uses Looped ConvNeXt noise-scheduled loop depth `r(t) = (5, 3, 0, 0)`:
-        - `step_idx == 0` (`t = 1000`): 5 recurrent passes (`31x31` reach), evicts top `p0` active patches.
-        - `step_idx == 1` (`t = 750`):  3 recurrent passes (`19x19` reach), evicts top `0.75 * p0` active patches.
+        - `step_idx == 0` (`t = 1000`): 5 recurrent passes (`31x31` reach), evicts top `p0` (10-25%) active patches.
+        - `step_idx == 1` (`t = 750`):  3 recurrent passes (`19x19` reach), evicts top `0.50 * p0` (5-12.5%) patches.
         - `step_idx >= 2` (`t in {500, 250}` or clean `t = 0`): returns `None` (no `K_local` eviction).
         """
         if (
@@ -602,8 +608,7 @@ class EntityBank:
                 grid_h=self.cfg.grid_h,
                 grid_w=self.cfg.grid_w,
             )
-            p0 = max(0.35, min(0.80, 0.35 + 0.90 * self._switch_rho))
-            p_step = p0 if step_i == 0 else (0.75 * p0)
+            p_step = self._looped_evict_frac(step_i)
             n_drop = max(1, min(fs - self.cfg.m_min, int(round(p_step * fs))))
             evict_cpu = torch.zeros(fs, dtype=torch.bool)
             top_drop = torch.topk(ready_map, k=n_drop, dim=-1).indices
