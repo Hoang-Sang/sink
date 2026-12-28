@@ -30,7 +30,7 @@ from entity_sink.rope_ragged import (
     make_contiguous_frame_rope_indices,
     make_trimmed_local_rope_indices,
 )
-from wan.modules.attention import attention
+from wan.modules.attention import attention, compute_head_logit_std, split_lse_attention
 from wan.modules.model import (
     MLPProj,
     WAN_CROSSATTENTION_CLASSES,
@@ -326,15 +326,26 @@ class CausalWanSelfAttention(nn.Module):
         roped_query = causal_rope_apply(q, grid_sizes, freqs, start_frame=rope_start_f).type_as(v)
 
         # Assemble strictly iso-budget [K_sink; K_entity^act; K_local] <= max_attention_size
-        parts_k: List[torch.Tensor] = []
-        parts_v: List[torch.Tensor] = []
+        base_k_parts: List[torch.Tensor] = []
+        base_v_parts: List[torch.Tensor] = []
+        base_u_parts: List[torch.Tensor] = []
+        k_ent_roped: Optional[torch.Tensor] = None
+        v_ent_roped: Optional[torch.Tensor] = None
         used_tokens = 0
         n_sink_used = 0
         n_ent_used = 0
         n_local_used = 0
         ent_slices_used: List[Tuple[int, int, Optional[Tuple[int, int, int, int]]]] = []
 
-        evict_mask_1f = entity_bank.get_looped_local_evict_mask(device=k.device)
+        use_cont_switch = bool(entity_bank.cfg.use_continuous_switch_attenuation)
+        conflict_1f = (
+            entity_bank.get_looped_conflict_field(device=k.device) if use_cont_switch else None
+        )
+        evict_mask_1f = (
+            None if use_cont_switch else entity_bank.get_looped_local_evict_mask(device=k.device)
+        )
+        # Noise ratio t/T for 4-step schedule [1000, 750, 500, 250] -> (1.0, 0.75, 0.5, 0.25)
+        noise_frac = max(0.0, 1.0 - 0.25 * float(entity_bank.current_step_idx))
 
         if n_sink_f > 0:
             k_sink_raw = temp_k[:, :planned_sink_used]
@@ -348,8 +359,7 @@ class CausalWanSelfAttention(nn.Module):
                 and entity_bank.current_step_idx == 0
                 and current_start_frame >= self.sink_size
             ):
-                # Mask only the conflicted foreground hotspot in K_sink at t=1000 so static
-                # background/lighting stays anchored while preventing Frame-0 pose snap-back.
+                # Legacy binary K_sink mask at t=1000 when continuous attenuation is disabled
                 sink_keep = ~evict_mask_1f[s_sink]
                 if bool(sink_keep.any().item()):
                     k_sink_raw = k_sink_raw[:, sink_keep]
@@ -359,8 +369,18 @@ class CausalWanSelfAttention(nn.Module):
             k_sink = apply_ragged_3d_rope(
                 k_sink_raw, t_sink, s_sink, freqs, grid_w=entity_bank.cfg.grid_w
             ).type_as(v)
-            parts_k.append(k_sink)
-            parts_v.append(v_sink)
+            base_k_parts.append(k_sink)
+            base_v_parts.append(v_sink)
+            if conflict_1f is not None:
+                if (
+                    entity_bank.cfg.readiness_mask_sink_t1000
+                    and entity_bank.current_step_idx == 0
+                    and current_start_frame >= self.sink_size
+                ):
+                    u_sink = noise_frac * conflict_1f[s_sink]
+                else:
+                    u_sink = torch.zeros(k_sink.shape[1], device=k.device, dtype=torch.float32)
+                base_u_parts.append(u_sink)
             n_sink_used = int(k_sink.shape[1])
             used_tokens += n_sink_used
 
@@ -386,12 +406,11 @@ class CausalWanSelfAttention(nn.Module):
                 elif self.sink_size != entity_bank.cfg.sink_frames:
                     t_ent = (self.sink_size + (t_ent - entity_bank.cfg.sink_frames)).clamp(min=0)
 
-                k_ent = apply_ragged_3d_rope(
+                k_ent_roped = apply_ragged_3d_rope(
                     k_ent_raw, t_ent, s_ent, freqs, grid_w=entity_bank.cfg.grid_w
                 ).type_as(v)
-                parts_k.append(k_ent)
-                parts_v.append(v_ent)
-                n_ent_used = int(k_ent.shape[1])
+                v_ent_roped = v_ent
+                n_ent_used = int(k_ent_roped.shape[1])
                 used_tokens += n_ent_used
                 for s0, s1, box in raw_slices:
                     cs0, cs1 = min(s0, n_ent_used), min(s1, n_ent_used)
@@ -413,14 +432,15 @@ class CausalWanSelfAttention(nn.Module):
                 min_temporal_frame=local_base_frame,
             )
 
-            # Surgical Looped ConvNeXt-GRN pre-switch eviction inside OLDER K_local history,
-            # strictly preserving the immediate pre-switch bridge frame(s) (tk-1) 100% intact.
+            # Determine pre-switch token prefix length cleanly for both native_absolute & relativistic RoPE
+            if entity_bank.last_switch_frame > 0:
+                post_sw_toks = max(0, current_start_frame - entity_bank.last_switch_frame) * frame_seqlen
+                pre_sw_len = max(0, take_local - (num_new_tokens + post_sw_toks))
+            else:
+                pre_sw_len = max(0, take_local - num_new_tokens)
+
+            # Legacy binary eviction path (only when continuous attenuation is disabled)
             if evict_mask_1f is not None and take_local > num_new_tokens:
-                if entity_bank.last_switch_frame > 0:
-                    post_sw_toks = max(0, current_start_frame - entity_bank.last_switch_frame) * frame_seqlen
-                    pre_sw_len = max(0, take_local - (num_new_tokens + post_sw_toks))
-                else:
-                    pre_sw_len = take_local - num_new_tokens
                 preserve_toks = max(0, int(entity_bank.cfg.readiness_preserve_recent_frames)) * frame_seqlen
                 evict_prefix_len = max(0, pre_sw_len - preserve_toks)
                 if evict_prefix_len > 0:
@@ -436,20 +456,95 @@ class CausalWanSelfAttention(nn.Module):
             k_loc = apply_ragged_3d_rope(
                 k_loc_raw, t_loc, s_loc, freqs, grid_w=entity_bank.cfg.grid_w
             ).type_as(v)
-            parts_k.append(k_loc)
-            parts_v.append(v_loc)
+            base_k_parts.append(k_loc)
+            base_v_parts.append(v_loc)
+            if conflict_1f is not None:
+                u_loc = torch.zeros(k_loc.shape[1], device=k.device, dtype=torch.float32)
+                if pre_sw_len > 0 and k_loc.shape[1] >= pre_sw_len:
+                    # Age in frames before bridge frame tk-1: dt=0 on immediate bridge frame -> 1 - exp(0) = 0!
+                    idx_pre = torch.arange(pre_sw_len, device=k.device, dtype=torch.long)
+                    dt_frames = ((pre_sw_len - 1 - idx_pre) // frame_seqlen).float()
+                    age_weight = 1.0 - torch.exp(-dt_frames)
+                    u_loc[:pre_sw_len] = noise_frac * age_weight * conflict_1f[s_loc[:pre_sw_len]]
+                base_u_parts.append(u_loc)
             n_local_used = int(k_loc.shape[1])
 
-        k_cat = torch.cat(parts_k, dim=1)
-        v_cat = torch.cat(parts_v, dim=1)
-        entity_bank.record_active_attention_size(k_cat.shape[1], num_entity_tokens=n_ent_used)
+        k_base = torch.cat(base_k_parts, dim=1) if base_k_parts else k_ent_roped
+        v_base = torch.cat(base_v_parts, dim=1) if base_v_parts else v_ent_roped
+        total_active_kv = int(k_base.shape[1]) + (n_ent_used if base_k_parts else 0)
+        entity_bank.record_active_attention_size(total_active_kv, num_entity_tokens=n_ent_used)
 
-        use_region_mask = (
-            entity_bank.cfg.enable_region_gated_mask
+        use_soft_lse = (
+            entity_bank.cfg.use_soft_contour_lse_gating
+            and n_ent_used > 0
+            and k_ent_roped is not None
+            and v_ent_roped is not None
+            and bool(base_k_parts)
+            and conflict_1f is None
+        )
+        use_legacy_region_mask = (
+            (not entity_bank.cfg.use_soft_contour_lse_gating)
+            and entity_bank.cfg.enable_region_gated_mask
             and n_ent_used > 0
             and any(box is not None for _, _, box in ent_slices_used)
         )
-        if use_region_mask:
+
+        if conflict_1f is not None and base_u_parts:
+            # Continuous self-calibrated 1D key-side attenuation on switch high-noise steps (t=1000, 750):
+            # b(h, j, t) = -(t/T) * (1 - exp(-dt_j)) * delta(p_j) * sigma_logit(h) * sqrt(2 ln F_seq)
+            if n_ent_used > 0 and k_ent_roped is not None and v_ent_roped is not None:
+                k_cat = torch.cat([k_base[:, :n_sink_used], k_ent_roped, k_base[:, n_sink_used:]], dim=1)
+                v_cat = torch.cat([v_base[:, :n_sink_used], v_ent_roped, v_base[:, n_sink_used:]], dim=1)
+                u_sink_p = base_u_parts[0] if n_sink_used > 0 else torch.empty(0, device=k.device)
+                u_loc_p = base_u_parts[-1] if n_local_used > 0 else torch.empty(0, device=k.device)
+                u_ent_p = torch.zeros(n_ent_used, device=k.device, dtype=torch.float32)
+                u_cat = torch.cat([u_sink_p, u_ent_p, u_loc_p], dim=0)
+            else:
+                k_cat = k_base
+                v_cat = v_base
+                u_cat = torch.cat(base_u_parts, dim=0)
+
+            if float(u_cat.max().item()) > 1e-6:
+                sigma_logit = compute_head_logit_std(roped_query, k_cat)  # [B, H, 1, 1]
+                ev_scale = math.sqrt(2.0 * math.log(float(max(2, frame_seqlen))))
+                bias_1d = (-(sigma_logit * ev_scale) * u_cat.view(1, 1, 1, -1)).to(v_cat.dtype)
+                entity_bank.telemetry["continuous_switch_attn_calls"] = (
+                    int(entity_bank.telemetry.get("continuous_switch_attn_calls", 0)) + 1
+                )
+                out = F.scaled_dot_product_attention(
+                    roped_query.transpose(1, 2),
+                    k_cat.transpose(1, 2),
+                    v_cat.transpose(1, 2),
+                    attn_mask=bias_1d,
+                ).transpose(1, 2)
+            else:
+                out = attention(roped_query, k_cat, v_cat)
+        elif use_soft_lse:
+            # Split FlashAttention-2 on unmasked K_base (~97% KV) + Online LSE-Merge on contour-gated K_entity (~3% KV)
+            entity_bank.telemetry["lse_split_attn_calls"] = (
+                int(entity_bank.telemetry.get("lse_split_attn_calls", 0)) + 1
+            )
+            entity_bank.telemetry["region_mask_active_calls"] = (
+                int(entity_bank.telemetry.get("region_mask_active_calls", 0)) + 1
+            )
+            ent_log_bias = entity_bank.get_cached_ent_log_bias(
+                gen_frame=gen_frame,
+                n_ent=n_ent_used,
+                ent_slices=ent_slices_used,
+                device=k.device,
+            )
+            out = split_lse_attention(
+                roped_query,
+                k_base,
+                v_base,
+                k_ent_roped,
+                v_ent_roped,
+                ent_log_bias=ent_log_bias,
+                tile_q=frame_seqlen,
+            )
+        elif use_legacy_region_mask:
+            k_cat = torch.cat([k_base[:, :n_sink_used], k_ent_roped, k_base[:, n_sink_used:]], dim=1)
+            v_cat = torch.cat([v_base[:, :n_sink_used], v_ent_roped, v_base[:, n_sink_used:]], dim=1)
             entity_bank.telemetry["region_mask_active_calls"] = (
                 int(entity_bank.telemetry.get("region_mask_active_calls", 0)) + 1
             )
@@ -472,6 +567,12 @@ class CausalWanSelfAttention(nn.Module):
                 attn_mask=attn_mask,
             ).transpose(1, 2)
         else:
+            if n_ent_used > 0 and k_ent_roped is not None and v_ent_roped is not None and bool(base_k_parts):
+                k_cat = torch.cat([k_base[:, :n_sink_used], k_ent_roped, k_base[:, n_sink_used:]], dim=1)
+                v_cat = torch.cat([v_base[:, :n_sink_used], v_ent_roped, v_base[:, n_sink_used:]], dim=1)
+            else:
+                k_cat = k_base
+                v_cat = v_base
             out = attention(roped_query, k_cat, v_cat)
 
         out = self.o(out.flatten(2))

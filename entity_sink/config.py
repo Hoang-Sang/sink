@@ -78,7 +78,9 @@ class EntitySinkConfig:
     active_only_no_dormant: bool = False     # True => active-only entity bank (do not park absent entities in dormant sleep)
     looped_switch_blocks: int = 1            # Post-switch blocks applying noise-scheduled r(t)=(5,3,0,0) local eviction
     readiness_preserve_recent_frames: int = 1  # Keep immediate bridge frame (tk-1) 100% intact in K_local for smooth motion
-    readiness_mask_sink_t1000: bool = True     # Mask conflicted foreground patches in K_sink at t=1000 only to stop Frame-0 snap-back
+    readiness_mask_sink_t1000: bool = True     # Attenuate conflicted foreground patches in K_sink at t=1000 only to stop Frame-0 snap-back
+    use_continuous_switch_attenuation: bool = False  # True => continuous self-calibrated 1D logit damping (replaces binary token eviction)
+    use_soft_contour_lse_gating: bool = False        # True => Split FlashAttn-2 + Online LSE-Merge with soft cross-attention contour weights
     max_active_entities: int = 3               # Matches the 3 dedicated entity RoPE slots [S, S+1, S+2] (zero slot collisions)
     min_candidate_role_priority: float = 0.55  # Filter low-salience locative/background phrases out of Entity Bank
 
@@ -153,9 +155,11 @@ class EntitySinkConfig:
 
     @classmethod
     def looped_readiness_default(cls, **overrides) -> "EntitySinkConfig":
-        """Preset enabling Looped ConvNeXt-GRN Spatial Readiness without SVD or dormant sleep."""
+        """Preset enabling adaptive continuous KV switch attenuation, dual-view Entity KV, and Split-LSE contour gating."""
         defaults = dict(
             use_looped_readiness=True,
+            use_continuous_switch_attenuation=True,
+            use_soft_contour_lse_gating=True,
             active_only_no_dormant=True,
             b_dorm=0,
             k_max_dormant=0,
@@ -164,7 +168,6 @@ class EntitySinkConfig:
             readiness_preserve_recent_frames=1,
             readiness_mask_sink_t1000=True,
             auto_2d_reanchor=True,
-            region_mask_dilate=3,
             max_active_entities=3,
             min_candidate_role_priority=0.55,
         )

@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+import math
 import warnings
 
 import torch
@@ -27,6 +28,8 @@ except ModuleNotFoundError:
 __all__ = [
     "flash_attention",
     "attention",
+    "compute_head_logit_std",
+    "split_lse_attention",
 ]
 
 
@@ -201,3 +204,157 @@ def attention(
         causal=causal,
         dtype=dtype,
     )
+
+
+def compute_head_logit_std(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Exact algebraic per-head std of `Q K^T / sqrt(d)` in O((L_q + L_k) * d^2) without L_q x L_k materialization.
+
+    Args:
+        q: `[B, L_q, H, D]`
+        k: `[B, L_k, H, D]`
+
+    Returns:
+        `sigma`: `[B, H, 1, 1]` float32 per-head standard deviation of pre-softmax attention logits.
+    """
+    b, l_q, h, d = q.shape
+    l_k = k.shape[1]
+    q_f = q.transpose(1, 2).float()  # [B, H, L_q, D]
+    k_f = k.transpose(1, 2).float()  # [B, H, L_k, D]
+    q_mean = q_f.mean(dim=2)         # [B, H, D]
+    k_mean = k_f.mean(dim=2)         # [B, H, D]
+    e_dot = (q_mean * k_mean).sum(dim=-1)  # [B, H]
+    q_cov = torch.matmul(q_f.transpose(-2, -1), q_f) / float(max(1, l_q))  # [B, H, D, D]
+    k_cov = torch.matmul(k_f.transpose(-2, -1), k_f) / float(max(1, l_k))  # [B, H, D, D]
+    e_dot2 = (q_cov * k_cov).sum(dim=(-2, -1))  # [B, H]
+    var = ((e_dot2 - e_dot.square()) / float(max(1, d))).clamp_min(1e-6)
+    return var.sqrt().view(b, h, 1, 1)
+
+
+def _base_attention_with_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run unmasked FlashAttention (or efficient/tiled fallback) returning `(out [B,H,L_q,D], lse [B,H,L_q])`."""
+    b, l_q, h, d = q.shape
+    half_dtypes = (torch.float16, torch.bfloat16)
+
+    if q.device.type == "cuda" and q.dtype in half_dtypes:
+        k_cast = k.to(q.dtype)
+        v_cast = v.to(q.dtype)
+        if FLASH_ATTN_3_AVAILABLE and hasattr(flash_attn_interface, "flash_attn_func"):
+            res = flash_attn_interface.flash_attn_func(
+                q.contiguous(), k_cast.contiguous(), v_cast.contiguous(), softmax_scale=softmax_scale, causal=False
+            )
+            out_fa, lse_fa = res[0], res[1]
+            return out_fa.transpose(1, 2).float(), lse_fa.reshape(b, h, -1)[:, :, :l_q].float()
+        if FLASH_ATTN_2_AVAILABLE and hasattr(flash_attn, "flash_attn_func"):
+            out_fa, lse_fa, _ = flash_attn.flash_attn_func(
+                q.contiguous(),
+                k_cast.contiguous(),
+                v_cast.contiguous(),
+                dropout_p=0.0,
+                softmax_scale=softmax_scale,
+                causal=False,
+                return_attn_probs=True,
+            )
+            return out_fa.transpose(1, 2).float(), lse_fa.reshape(b, h, -1)[:, :, :l_q].float()
+
+        q_bhld = q.transpose(1, 2).contiguous()
+        k_bhld = k_cast.transpose(1, 2).contiguous()
+        v_bhld = v_cast.transpose(1, 2).contiguous()
+        major_cap = torch.cuda.get_device_capability(q.device)[0]
+        if major_cap >= 8 and d <= 256:
+            res = torch.ops.aten._scaled_dot_product_flash_attention(
+                q_bhld, k_bhld, v_bhld, 0.0, False, False, scale=softmax_scale
+            )
+            return res[0].float(), res[1][:, :, :l_q].float()
+        res = torch.ops.aten._scaled_dot_product_efficient_attention(
+            q_bhld, k_bhld, v_bhld, None, True, 0.0, False, scale=softmax_scale
+        )
+        return res[0].float(), res[1][:, :, :l_q].float()
+
+    # Exact float32 tiled fallback (CPU unit tests or FP32 tensors)
+    q_bhld = q.transpose(1, 2).float()
+    k_bhld = k.transpose(1, 2).float()
+    v_bhld = v.transpose(1, 2).float()
+    scores = torch.matmul(q_bhld, k_bhld.transpose(-2, -1)) * softmax_scale
+    lse = torch.logsumexp(scores, dim=-1)
+    probs = torch.exp(scores - lse.unsqueeze(-1))
+    out = torch.matmul(probs, v_bhld)
+    return out, lse
+
+
+def split_lse_attention(
+    q: torch.Tensor,
+    k_base: torch.Tensor,
+    v_base: torch.Tensor,
+    k_ent: torch.Tensor,
+    v_ent: torch.Tensor,
+    ent_log_bias: torch.Tensor | None = None,
+    tile_q: int = 1560,
+) -> torch.Tensor:
+    """Exact Online-Softmax (LSE) split attention: unmasked FlashAttn on `K_base` + contour-gated `K_ent`.
+
+    Mathematically identical to full `SDPA(Q, [K_base; K_ent], [V_base; V_ent], [0; ent_log_bias])`
+    while keeping `K_base` (`~97%` of KV) in pure FlashAttention-2 and tiling the tiny `K_ent` slice
+    (`~3%` of KV) for minimal peak VRAM and zero NaNs even on fully masked (`-inf`) query rows.
+
+    Args:
+        q: `[B, L_q, H, D]`
+        k_base, v_base: `[B, L_base, H, D]` (unmasked `K_sink + K_local`)
+        k_ent, v_ent: `[B, L_ent, H, D]` (active entity bank `K_entity^act`)
+        ent_log_bias: Optional `[1, 1, L_q, L_ent]` additive float bias (`log(w_e(p))` or `-inf`).
+        tile_q: Query tile size (default `1560` = 1 latent frame).
+
+    Returns:
+        `out`: `[B, L_q, H, D]` in `q.dtype`.
+    """
+    if k_ent.shape[1] == 0:
+        return attention(q, k_base, v_base)
+
+    b, l_q, h, d = q.shape
+    scale = 1.0 / math.sqrt(float(d))
+    out_base, lse_base = _base_attention_with_lse(q, k_base, v_base, softmax_scale=scale)
+
+    q_bhld = q.transpose(1, 2)
+    ke_bhld = k_ent.transpose(1, 2).to(q.dtype)
+    ve_bhld = v_ent.transpose(1, 2).to(q.dtype)
+    out_merged = torch.empty((b, h, l_q, d), device=q.device, dtype=torch.float32)
+
+    step_q = max(1, int(tile_q))
+    for q0 in range(0, l_q, step_q):
+        q1 = min(l_q, q0 + step_q)
+        qt = q_bhld[:, :, q0:q1]
+        # Matmul in model dtype (BF16/FP16 on CUDA) then promote logits to FP32 for exact LSE
+        logits_e = torch.matmul(qt, ke_bhld.transpose(-2, -1)).float() * scale
+        if ent_log_bias is not None:
+            logits_e = logits_e + ent_log_bias[:, :, q0:q1, :].float()
+
+        max_e = logits_e.amax(dim=-1)  # [B, H, tile]
+        valid_row = torch.isfinite(max_e)
+        safe_max = torch.where(valid_row, max_e, torch.zeros_like(max_e))
+        exp_e = torch.where(
+            valid_row.unsqueeze(-1),
+            torch.exp((logits_e - safe_max.unsqueeze(-1)).clamp(max=0.0)),
+            torch.zeros_like(logits_e),
+        )
+        sum_e = exp_e.sum(dim=-1)  # [B, H, tile]
+        lse_e = torch.where(
+            valid_row & (sum_e > 0.0),
+            safe_max + torch.log(sum_e.clamp_min(1e-30)),
+            torch.full_like(max_e, float("-inf")),
+        )
+        probs_e = exp_e / sum_e.clamp_min(1e-30).unsqueeze(-1)
+        out_e = torch.matmul(probs_e.to(ve_bhld.dtype), ve_bhld).float()
+
+        lse_b = lse_base[:, :, q0:q1]
+        out_b = out_base[:, :, q0:q1]
+        m = torch.maximum(lse_b, lse_e)
+        w_b = torch.exp(lse_b - m)
+        w_e = torch.where(torch.isfinite(lse_e), torch.exp(lse_e - m), torch.zeros_like(w_b))
+        denom = (w_b + w_e).clamp_min(1e-30).unsqueeze(-1)
+        out_merged[:, :, q0:q1] = (w_b.unsqueeze(-1) * out_b + w_e.unsqueeze(-1) * out_e) / denom
+
+    return out_merged.transpose(1, 2).contiguous().to(q.dtype)

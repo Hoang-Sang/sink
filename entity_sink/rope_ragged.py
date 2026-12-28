@@ -93,13 +93,32 @@ def compute_spatial_box(
     spatial_idx: torch.Tensor,
     grid_h: int = 30,
     grid_w: int = 52,
+    trim_q: float = 0.0,
 ) -> tuple[int, int, int, int]:
-    """Compute tight `(y1, x1, y2, x2)` patch-grid bounding box (inclusive) for `spatial_idx`."""
+    """Compute `(y1, x1, y2, x2)` patch-grid bounding box (inclusive) for `spatial_idx`.
+
+    When `trim_q > 0` (e.g. `0.10` for auto-tracked boxes) and enough patches exist,
+    trims outlier cross-attention patches using `[trim_q, 1 - trim_q]` quantiles.
+    """
     if spatial_idx.numel() == 0:
         return (0, 0, grid_h - 1, grid_w - 1)
     s = spatial_idx.long()
     h = (s // grid_w).clamp(0, grid_h - 1)
     w = (s % grid_w).clamp(0, grid_w - 1)
+    if trim_q > 0.0 and int(s.numel()) >= 10:
+        q_lo = float(max(0.0, min(0.45, trim_q)))
+        q_hi = 1.0 - q_lo
+        hf = h.float()
+        wf = w.float()
+        y1 = int(round(float(torch.quantile(hf, q_lo).item())))
+        y2 = int(round(float(torch.quantile(hf, q_hi).item())))
+        x1 = int(round(float(torch.quantile(wf, q_lo).item())))
+        x2 = int(round(float(torch.quantile(wf, q_hi).item())))
+        y1 = max(0, min(grid_h - 1, y1))
+        y2 = max(y1, min(grid_h - 1, y2))
+        x1 = max(0, min(grid_w - 1, x1))
+        x2 = max(x1, min(grid_w - 1, x2))
+        return (y1, x1, y2, x2)
     return (
         int(h.min().item()),
         int(w.min().item()),
@@ -242,3 +261,67 @@ def build_region_gated_attn_mask(
     ent_block_full = ent_block_frame.unsqueeze(0).expand(gen_frame, fs, n_ent).reshape(l_q, n_ent)
     mask[0, 0, :, n_sink : n_sink + n_ent] = ent_block_full
     return mask
+
+
+def build_soft_contour_ent_log_bias(
+    gen_frame: int,
+    n_ent: int,
+    ent_contour_slices: list[
+        tuple[int, int, torch.Tensor | None, tuple[int, int, int, int] | None]
+    ],
+    grid_h: int = 30,
+    grid_w: int = 52,
+    eps: float = 1e-4,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Build parameter-free entity-only soft contour ownership log-bias `[1, 1, gen_frame * fs, n_ent]`.
+
+    Each active entity slice `(s0, s1, contour_1f, fallback_box)` contributes a continuous `[fs]`
+    confidence map `c_e(p) in [0, 1]` (directly from Looped-GRN cross-attention, or a box indicator
+    when an explicit manual `shot_plan` box is supplied). Background residual is
+    `c_bg(p) = max(0, 1 - max_e c_e(p))`, giving exclusive normalized ownership:
+        `w_e(p) = c_e(p) / (c_bg(p) + sum_{e'} c_{e'}(p) + 1e-6)`
+    and additive log-weight `log(clamp(w_e(p), min=eps))`.
+    Zero dilation knobs, zero bounding-box leak, and ~30x smaller than a full-KV attention mask.
+    """
+    fs = grid_h * grid_w
+    l_q = gen_frame * fs
+    if n_ent <= 0 or not ent_contour_slices:
+        return torch.zeros((1, 1, l_q, n_ent), dtype=torch.float32, device=device)
+
+    lin = torch.arange(fs, device=device, dtype=torch.long)
+    qh = lin // grid_w
+    qw = lin % grid_w
+
+    ent_maps: list[tuple[int, int, torch.Tensor]] = []
+    any_spatial = False
+    for s0, s1, c_map, box in ent_contour_slices:
+        if s1 <= s0:
+            continue
+        if c_map is not None and int(c_map.numel()) == fs:
+            cm = c_map.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+            any_spatial = True
+        elif box is not None:
+            y1, x1, y2, x2 = box
+            inside = (qh >= int(y1)) & (qh <= int(y2)) & (qw >= int(x1)) & (qw <= int(x2))
+            cm = inside.float()
+            any_spatial = True
+        else:
+            cm = torch.ones((fs,), dtype=torch.float32, device=device)
+        ent_maps.append((s0, s1, cm))
+
+    if not any_spatial or not ent_maps:
+        return torch.zeros((1, 1, l_q, n_ent), dtype=torch.float32, device=device)
+
+    stacked = torch.stack([m for _, _, m in ent_maps], dim=0)  # [K, fs]
+    max_ent = stacked.amax(dim=0)                              # [fs]
+    c_bg = (1.0 - max_ent).clamp_min(0.0)                      # [fs]
+    denom = (c_bg + stacked.sum(dim=0)).clamp_min(1e-6)        # [fs]
+
+    log_bias_1f = torch.zeros((fs, n_ent), dtype=torch.float32, device=device)
+    for idx, (s0, s1, cm) in enumerate(ent_maps):
+        w_e = (cm / denom).clamp(min=eps, max=1.0)
+        log_bias_1f[:, s0:s1] = torch.log(w_e).unsqueeze(-1)
+
+    full = log_bias_1f.unsqueeze(0).expand(gen_frame, fs, n_ent).reshape(1, 1, l_q, n_ent).contiguous()
+    return full

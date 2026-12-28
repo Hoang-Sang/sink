@@ -16,7 +16,12 @@ from .looped_readiness import (
     looped_grn_propagate,
     normalize_map_01,
 )
-from .rope_ragged import compute_spatial_box, remap_spatial_indices, translate_spatial_indices
+from .rope_ragged import (
+    build_soft_contour_ent_log_bias,
+    compute_spatial_box,
+    remap_spatial_indices,
+    translate_spatial_indices,
+)
 from .text_entities import (
     NounSpan,
     align_spans_to_umt5_tokens,
@@ -53,7 +58,9 @@ class NewbornCandidate:
     pending_spatial_idx: Optional[torch.Tensor] = None
     pending_target_m: int = 0
     pending_pool_scores: Optional[torch.Tensor] = None
+    best_contour_map: Optional[torch.Tensor] = None
     fg_focus: float = 1.0
+    sink_novelty: float = 0.5
     promoted_entity_id: Optional[int] = None
 
 
@@ -87,6 +94,7 @@ class EntityView:
     k_blocks: Dict[int, torch.Tensor]      # block_idx -> [1, M_view, H, D] pre-RoPE
     v_blocks: Dict[int, torch.Tensor]      # block_idx -> [1, M_view, H, D]
     key_proto: Optional[torch.Tensor] = None  # [D_flat] unit-normalized prototype for view diversity
+    segment_idx: int = 0
 
 
 @dataclass
@@ -110,10 +118,13 @@ class EntityRecord:
     manual_target_box: bool = False
     mirror_x: bool = False
     fg_focus: float = 1.0
+    sink_novelty: float = 0.5
     role_priority: float = 1.0
     active_segment_count: int = 1
+    contour_map: Optional[torch.Tensor] = None  # [frame_seqlen] smooth [0, 1] Looped-GRN ownership map
     cur_token_indices: List[int] = field(default_factory=list)
     best_view_score: float = -1e9
+    last_view_refresh_seg: int = -1
     pending_view_capture: bool = False
     pending_view_f_star: int = 0
     pending_view_spatial_idx: Optional[torch.Tensor] = None
@@ -168,6 +179,7 @@ class EntityBank:
         # Looped ConvNeXt-GRN Spatial Readiness state
         self.last_ca_block_mean: Optional[torch.Tensor] = None       # [F, 1560, L_valid]
         self.last_patch_features: Optional[torch.Tensor] = None      # [1560, D] pre-RoPE contour affinity features
+        self._sink_mid_v: Optional[torch.Tensor] = None              # [1560, D] Frame-0 mid-block normalized V for Sink-Novelty
         self._prev_fg_centroid: Optional[Tuple[float, float]] = None
         self._prev_fg_vel: Tuple[float, float] = (0.0, 0.0)
         self._advected_motion_seed: Optional[torch.Tensor] = None    # [1560] predictive motion corridor
@@ -177,7 +189,10 @@ class EntityBank:
         self._switch_rho: float = 0.0
         self.last_switch_frame: int = -1
         self.readiness_blocks_remaining: int = 0
+        self._cached_conflict_maps: Dict[int, torch.Tensor] = {}
         self._cached_evict_masks: Dict[int, torch.Tensor] = {}
+        self._cached_ent_log_bias: Optional[Tuple[Tuple[Any, ...], torch.Tensor]] = None
+        self._last_active_slice_eids: List[int] = []
 
         self.candidates: List[NewbornCandidate] = []
         self.entities: Dict[int, EntityRecord] = {}
@@ -203,6 +218,8 @@ class EntityBank:
             "entity_inject_calls": 0,
             "max_entity_tokens_injected": 0,
             "region_mask_active_calls": 0,
+            "lse_split_attn_calls": 0,
+            "continuous_switch_attn_calls": 0,
             "multiview_cross_seg_captures": 0,
             "looped_readiness_switches": [],
             "segments": [],
@@ -360,10 +377,11 @@ class EntityBank:
                     rec.mirror_x = bool(spec.get("mirror", False))
 
     def _entity_priority(self, rec: EntityRecord, omega_bar: float = 1.0) -> float:
-        """Persistence- and grammatical-role-weighted priority protecting recurring foreground subjects."""
+        """Persistence-, foreground-, and Sink-Novelty-weighted priority protecting moving actors & props."""
         fg_factor = (0.85 + 0.15 * rec.fg_focus) if self.cfg.use_looped_readiness else 1.0
+        nov_factor = (0.5 + float(rec.sink_novelty)) if self.cfg.use_looped_readiness else 1.0
         persist_boost = 1.0 + 0.20 * min(max(0, rec.active_segment_count - 1), 5)
-        return float(omega_bar * rec.role_priority * persist_boost * fg_factor)
+        return float(omega_bar * rec.role_priority * persist_boost * fg_factor * nov_factor)
 
     def classify_switch_mode(
         self,
@@ -444,7 +462,9 @@ class EntityBank:
             self.current_switch_mode = "continuous"
             self.last_switch_frame = -1
             self.readiness_blocks_remaining = 0
+            self._cached_conflict_maps.clear()
             self._cached_evict_masks.clear()
+            self._cached_ent_log_bias = None
             self.apply_shot_plan_layout(shot_plan)
 
         self.current_segment_idx = segment_idx
@@ -453,6 +473,7 @@ class EntityBank:
         self._probe_maps = {}
         self._all_probe_maps = {}
         self._noise_ca_maps = {}
+        self._cached_ent_log_bias = None
 
         spans = extract_noun_chunks(cleaned, self.cfg.boilerplate_nouns)
         span_tokens = align_spans_to_umt5_tokens(cleaned, spans, tokenizer_wrapper)
@@ -471,16 +492,24 @@ class EntityBank:
                         break
             if not matched_toks:
                 import re as _re_al
-                head_m = _re_al.search(rf"\b{_re_al.escape(rec.head)}s?\b", cleaned, flags=_re_al.IGNORECASE)
-                if head_m is not None:
-                    tmp_span = NounSpan(
-                        text=cleaned[head_m.start() : head_m.end()],
-                        head=rec.head,
-                        start_char=head_m.start(),
-                        end_char=head_m.end(),
-                    )
-                    tmp_aligned = align_spans_to_umt5_tokens(cleaned, [tmp_span], tokenizer_wrapper)
-                    matched_toks = list(tmp_aligned.get(tmp_span.text, []))
+                # Try exact head noun first, then any content word from rec.name present in the prompt
+                search_words = [rec.head] + [
+                    w for w in reversed(_re_al.findall(r"[A-Za-z][A-Za-z0-9'-]+", rec.name))
+                    if len(w) >= 3 and w.lower() != rec.head.lower()
+                ]
+                for sw in search_words:
+                    head_m = _re_al.search(rf"\b{_re_al.escape(sw)}s?\b", cleaned, flags=_re_al.IGNORECASE)
+                    if head_m is not None:
+                        tmp_span = NounSpan(
+                            text=cleaned[head_m.start() : head_m.end()],
+                            head=sw,
+                            start_char=head_m.start(),
+                            end_char=head_m.end(),
+                        )
+                        tmp_aligned = align_spans_to_umt5_tokens(cleaned, [tmp_span], tokenizer_wrapper)
+                        matched_toks = list(tmp_aligned.get(tmp_span.text, []))
+                        if matched_toks:
+                            break
             rec.cur_token_indices = [t for t in matched_toks if 0 <= t < valid_len]
             if self.cfg.auto_2d_reanchor and (not rec.manual_target_box) and rec.target_box is None and rec.src_box is not None:
                 rec.target_box = rec.src_box
@@ -587,6 +616,8 @@ class EntityBank:
             new_norm = normalize_map_01(new_map.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(-1)
             base_seed = self._switch_pred_seed if self._switch_pred_seed is not None else torch.zeros_like(new_norm)
             self._switch_live_seed = torch.maximum(base_seed, 0.90 * new_norm)
+            self._cached_conflict_maps.pop(0, None)
+            self._cached_conflict_maps.pop(1, None)
             self._cached_evict_masks.pop(0, None)
             self._cached_evict_masks.pop(1, None)
 
@@ -614,18 +645,20 @@ class EntityBank:
         self._switch_w_new_cur = w_new
         self._switch_rho = rho
         self.readiness_blocks_remaining = int(self.cfg.looped_switch_blocks)
+        self._cached_conflict_maps.clear()
         self._cached_evict_masks.clear()
         self._noise_ca_maps.clear()
 
-        p0 = self._looped_evict_frac(0)
-        p1 = self._looped_evict_frac(1)
-        self.telemetry["looped_readiness_switches"].append({
+        sw_entry: Dict[str, Any] = {
             "segment": segment_idx,
             "rho": round(rho, 4),
-            "evict_frac_t1000": round(p0, 4),
-            "evict_frac_t750": round(p1, 4),
+            "mode": "continuous_attenuation" if self.cfg.use_continuous_switch_attenuation else "binary_evict",
             "vel_yx": (round(self._prev_fg_vel[0], 3), round(self._prev_fg_vel[1], 3)),
-        })
+        }
+        if not self.cfg.use_continuous_switch_attenuation:
+            sw_entry["evict_frac_t1000"] = round(self._looped_evict_frac(0), 4)
+            sw_entry["evict_frac_t750"] = round(self._looped_evict_frac(1), 4)
+        self.telemetry["looped_readiness_switches"].append(sw_entry)
 
     def _looped_evict_frac(self, step_idx: int) -> float:
         """Ultra-clean surgical eviction ceiling (8-20% at t=1000, 3.2-8% at t=750) preserving switch continuity."""
@@ -637,13 +670,13 @@ class EntityBank:
         self.last_switch_frame = int(switch_latent_frame)
         self.telemetry["switch_latent_frames"].append(int(switch_latent_frame))
 
-    def get_looped_local_evict_mask(self, device: torch.device) -> Optional[torch.Tensor]:
-        """Return `[1560]` boolean mask (`True` = evict active readiness patch from older historical `K_local`).
+    def get_looped_conflict_field(self, device: torch.device) -> Optional[torch.Tensor]:
+        """Return continuous Looped ConvNeXt-GRN spatial conflict field `delta in [0, 1]^{1560}`.
 
-        Uses Looped ConvNeXt noise-scheduled loop depth `r(t) = (5, 3, 0, 0)`:
-        - `step_idx == 0` (`t = 1000`): 5 recurrent passes (`31x31` reach), evicts top `p0` (10-25%) active patches.
-        - `step_idx == 1` (`t = 750`):  3 recurrent passes (`19x19` reach), evicts top `0.50 * p0` (5-12.5%) patches.
-        - `step_idx >= 2` (`t in {500, 250}` or clean `t = 0`): returns `None` (no `K_local` eviction).
+        Uses noise-scheduled loop depth `r(t) = (5, 3, 0, 0)` with zero binary top-k thresholds:
+        - `step_idx == 0` (`t = 1000`): 5 recurrent passes (`31x31` contour reach).
+        - `step_idx == 1` (`t = 750`):  3 recurrent passes (`19x19` contour reach).
+        - `step_idx >= 2` (`t in {500, 250}` or clean `t = 0`): returns `None`.
         """
         if (
             not self.cfg.use_looped_readiness
@@ -655,8 +688,7 @@ class EntityBank:
             return None
 
         step_i = int(self.current_step_idx)
-        if step_i not in self._cached_evict_masks:
-            fs = self.cfg.frame_seqlen
+        if step_i not in self._cached_conflict_maps:
             seed = self._switch_live_seed if self._switch_live_seed is not None else self._switch_pred_seed
             if seed is None or float(seed.max().item()) <= 1e-6:
                 return None
@@ -668,10 +700,21 @@ class EntityBank:
                 grid_h=self.cfg.grid_h,
                 grid_w=self.cfg.grid_w,
             )
+            self._cached_conflict_maps[step_i] = ready_map.detach().float().cpu().clamp(0.0, 1.0)
+        return self._cached_conflict_maps[step_i].to(device=device)
+
+    def get_looped_local_evict_mask(self, device: torch.device) -> Optional[torch.Tensor]:
+        """Return legacy `[1560]` boolean mask when `use_continuous_switch_attenuation=False`."""
+        ready_cpu = self.get_looped_conflict_field(torch.device("cpu"))
+        if ready_cpu is None:
+            return None
+        step_i = int(self.current_step_idx)
+        if step_i not in self._cached_evict_masks:
+            fs = self.cfg.frame_seqlen
             p_step = self._looped_evict_frac(step_i)
             n_drop = max(1, min(fs - self.cfg.m_min, int(round(p_step * fs))))
             evict_cpu = torch.zeros(fs, dtype=torch.bool)
-            top_drop = torch.topk(ready_map, k=n_drop, dim=-1).indices
+            top_drop = torch.topk(ready_cpu, k=n_drop, dim=-1).indices
             evict_cpu[top_drop] = True
             self._cached_evict_masks[step_i] = evict_cpu
         return self._cached_evict_masks[step_i].to(device=device)
@@ -679,7 +722,9 @@ class EntityBank:
     def finish_block(self) -> None:
         """Advance block-level Looped Spatial Readiness state after the clean `t = 0` commit pass."""
         self._noise_ca_maps.clear()
+        self._cached_conflict_maps.clear()
         self._cached_evict_masks.clear()
+        self._cached_ent_log_bias = None
         if self.readiness_blocks_remaining > 0:
             self.readiness_blocks_remaining -= 1
 
@@ -740,6 +785,7 @@ class EntityBank:
                 m_e = max(k_score, min(m_max_cap, above_e))
 
                 sel_e = cur_map_e
+                cm_e_cpu: Optional[torch.Tensor] = None
                 if self.cfg.use_looped_readiness:
                     cm_e = looped_grn_propagate(
                         F.relu(cur_map_e),
@@ -749,11 +795,18 @@ class EntityBank:
                         grid_w=self.cfg.grid_w,
                     ).to(device=cur_map_e.device, dtype=cur_map_e.dtype)
                     sel_e = (cur_map_e - mu_e) / (sig_e + 1e-6) + (cm_e - cm_e.mean()) / (cm_e.std() + 1e-6)
+                    cm_e_cpu = cm_e.detach().float().cpu().clamp(0.0, 1.0)
+                    if rec.contour_map is None or rec.contour_map.numel() != fs:
+                        rec.contour_map = cm_e_cpu
+                    else:
+                        rec.contour_map = (0.5 * rec.contour_map + 0.5 * cm_e_cpu).clamp(0.0, 1.0)
+                    self._cached_ent_log_bias = None
                 _, top_idx_e = torch.topk(sel_e, k=m_e, dim=-1)
                 top_idx_i16 = top_idx_e.to(torch.int16).cpu()
 
                 if self.cfg.auto_2d_reanchor and (not rec.manual_target_box):
-                    new_box = compute_spatial_box(top_idx_i16, self.cfg.grid_h, self.cfg.grid_w)
+                    # Quantile-trimmed box prevents 1-2 noisy outlier patches from exploding centroid/box
+                    new_box = compute_spatial_box(top_idx_i16, self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10)
                     if rec.target_box is None:
                         rec.target_box = new_box
                     else:
@@ -765,12 +818,14 @@ class EntityBank:
                             int(round(0.5 * oy2 + 0.5 * ny2)),
                             int(round(0.5 * ox2 + 0.5 * nx2)),
                         )
+                    self._cached_ent_log_bias = None
 
-                # Capture a diverse 2nd view in later segments (e.g., when a back-facing character turns to face camera)
+                # Threshold-free dual-view rolling pose refresh: capture the sharpest clean frame in each later segment
+                allow_rolling_refresh = self.cfg.use_looped_readiness or (len(rec.views) < self.cfg.max_views_per_entity)
                 if (
                     self.cfg.max_views_per_entity > 1
                     and self.current_segment_idx > rec.birth_segment
-                    and len(rec.views) < self.cfg.max_views_per_entity
+                    and allow_rolling_refresh
                     and best_val_e > rec.best_view_score
                 ):
                     rec.best_view_score = best_val_e
@@ -788,6 +843,9 @@ class EntityBank:
         l_valid = stacked.shape[1]
         stacked_f = stacked.view(num_frames, fs, l_valid)
 
+        # Precompute contrastive spatial score maps for all candidates so we can enforce
+        # parameter-free argmax patch exclusivity (overlapping phrases cannot split into 2 slots).
+        cand_scores_list: List[torch.Tensor] = []
         for cand in self.candidates:
             idx_t = torch.tensor(cand.token_indices, dtype=torch.long)
             w_t = cand.birth_weights
@@ -801,8 +859,14 @@ class EntityBank:
                 neg_map = stacked_f[:, :, other_mask].max(dim=-1).values
             else:
                 neg_map = torch.zeros_like(pos_map)
+            cand_scores_list.append(pos_map - self.cfg.mu_contrast * neg_map)  # [F, fs]
 
-            scores = pos_map - self.cfg.mu_contrast * neg_map  # [F, frame_seqlen]
+        cand_owner: Optional[torch.Tensor] = None
+        if self.cfg.use_looped_readiness and len(cand_scores_list) > 1:
+            cand_owner = torch.argmax(torch.stack(cand_scores_list, dim=0), dim=0)  # [F, fs]
+
+        for c_i, cand in enumerate(self.candidates):
+            scores = cand_scores_list[c_i]  # [F, frame_seqlen]
             # Size-independent frame score: mean of fixed top-M_min patches (v2 spec Section 4.4)
             top_min_vals, _ = torch.topk(scores, k=k_score, dim=-1)
             frame_scores = top_min_vals.mean(dim=-1)
@@ -812,7 +876,19 @@ class EntityBank:
             f_scores_cur = scores[best_f]
             mu_cur = float(f_scores_cur.mean().item())
             sigma_cur = float(f_scores_cur.std().item())
-            above_cur = int((f_scores_cur > (mu_cur + self.cfg.kappa_mask * sigma_cur)).sum().item())
+            peak_mask = f_scores_cur > (mu_cur + self.cfg.kappa_mask * sigma_cur)
+            above_cur = int(peak_mask.sum().item())
+            if cand_owner is not None:
+                # Scale-invariant argmax patch exclusivity: require owning at least half of
+                # this candidate's own peak region (works for both small props and large actors,
+                # while suppressing duplicate overlapping spans like "mural" vs "large, colorful mural").
+                if above_cur > 0:
+                    own_frac = float((cand_owner[best_f][peak_mask] == c_i).float().mean().item())
+                else:
+                    top_k_idx = torch.topk(f_scores_cur, k=k_score, dim=-1).indices
+                    own_frac = float((cand_owner[best_f][top_k_idx] == c_i).float().mean().item())
+                if own_frac < 0.5:
+                    continue
             m_cur = max(k_score, min(m_max_cap, above_cur))
             if (
                 self.cfg.auto_2d_reanchor
@@ -823,8 +899,9 @@ class EntityBank:
                 if not rec_cur.manual_target_box:
                     _, cur_top_idx = torch.topk(f_scores_cur, k=m_cur, dim=-1)
                     rec_cur.target_box = compute_spatial_box(
-                        cur_top_idx.to(torch.int16).cpu(), self.cfg.grid_h, self.cfg.grid_w
+                        cur_top_idx.to(torch.int16).cpu(), self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10
                     )
+                    self._cached_ent_log_bias = None
             if best_f_score > cand.best_score:
                 m_mask = m_cur
                 score_for_select = f_scores_cur
@@ -839,6 +916,7 @@ class EntityBank:
                     ca_z = (f_scores_cur - f_scores_cur.mean()) / (f_scores_cur.std() + 1e-6)
                     ct_z = (contour_map - contour_map.mean()) / (contour_map.std() + 1e-6)
                     score_for_select = ca_z + ct_z
+                    cand.best_contour_map = contour_map.detach().float().cpu().clamp(0.0, 1.0)
                     cm2d = contour_map.float().view(self.cfg.grid_h, self.cfg.grid_w)
                     if self.cfg.grid_h > 2 and self.cfg.grid_w > 2:
                         inter_mean = float(cm2d[1:-1, 1:-1].mean().item())
@@ -876,8 +954,12 @@ class EntityBank:
             # Record normalized head-averaged pre-RoPE patch features [1560, D] of latest clean frame
             k_last = F.normalize(k_unroped[0, -fs:].detach().float(), dim=-1).mean(dim=1)
             self.last_patch_features = F.normalize(k_last, dim=-1).cpu()
+            # Cache Frame-0 mid-block normalized V once for parameter-free Sink-Novelty ranking
+            if self._sink_mid_v is None and v.shape[1] >= fs:
+                v0 = F.normalize(v[0, :fs].detach().float(), dim=-1).mean(dim=1)
+                self._sink_mid_v = F.normalize(v0, dim=-1).cpu()
 
-        # Cross-segment diverse multi-view capture for already-active recurring entities
+        # Cross-segment sharp dual-view capture (`views[0]=birth anchor`, `views[1]=latest sharp pose`)
         for eid in self.active_ids:
             rec = self.entities.get(eid)
             if rec is None or not rec.pending_view_capture or rec.pending_view_spatial_idx is None:
@@ -893,25 +975,59 @@ class EntityBank:
                 v_sl_v = v_sl_v.cpu()
             if block_idx == 0:
                 proto_v = F.normalize(k_sl_v.float().mean(dim=1).flatten().cpu(), dim=0)
-                sims_v = [
-                    float(F.cosine_similarity(proto_v.unsqueeze(0), vo.key_proto.unsqueeze(0)).item())
-                    for vo in rec.views
-                    if vo.key_proto is not None
-                ]
-                is_div = (not sims_v) or (max(sims_v) < self.cfg.view_diversity_cos_thresh)
-                if is_div and len(rec.views) < self.cfg.max_views_per_entity:
-                    new_vw = EntityView(
-                        spatial_idx=rec.pending_view_spatial_idx,
-                        src_box=compute_spatial_box(rec.pending_view_spatial_idx, self.cfg.grid_h, self.cfg.grid_w),
-                        k_blocks={},
-                        v_blocks={},
-                        key_proto=proto_v,
+                if self.cfg.use_looped_readiness:
+                    # Threshold-free dual-view rolling pose refresh: never blocked by Block-0 DC cosine bias
+                    vw_box = compute_spatial_box(
+                        rec.pending_view_spatial_idx, self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10
                     )
-                    rec.views.append(new_vw)
-                    rec._pending_view_target = new_vw
-                    self.telemetry["multiview_cross_seg_captures"] = int(self.telemetry["multiview_cross_seg_captures"]) + 1
+                    if len(rec.views) < self.cfg.max_views_per_entity:
+                        new_vw = EntityView(
+                            spatial_idx=rec.pending_view_spatial_idx,
+                            src_box=vw_box,
+                            k_blocks={},
+                            v_blocks={},
+                            key_proto=proto_v,
+                            segment_idx=self.current_segment_idx,
+                        )
+                        rec.views.append(new_vw)
+                        rec._pending_view_target = new_vw
+                    else:
+                        tgt_vw = rec.views[-1]
+                        tgt_vw.spatial_idx = rec.pending_view_spatial_idx
+                        tgt_vw.src_box = vw_box
+                        tgt_vw.key_proto = proto_v
+                        tgt_vw.segment_idx = self.current_segment_idx
+                        tgt_vw.k_blocks.clear()
+                        tgt_vw.v_blocks.clear()
+                        rec._pending_view_target = tgt_vw
+                    if rec.last_view_refresh_seg != self.current_segment_idx:
+                        rec.last_view_refresh_seg = self.current_segment_idx
+                        self.telemetry["multiview_cross_seg_captures"] = (
+                            int(self.telemetry["multiview_cross_seg_captures"]) + 1
+                        )
                 else:
-                    rec._pending_view_target = None
+                    sims_v = [
+                        float(F.cosine_similarity(proto_v.unsqueeze(0), vo.key_proto.unsqueeze(0)).item())
+                        for vo in rec.views
+                        if vo.key_proto is not None
+                    ]
+                    is_div = (not sims_v) or (max(sims_v) < self.cfg.view_diversity_cos_thresh)
+                    if is_div and len(rec.views) < self.cfg.max_views_per_entity:
+                        new_vw = EntityView(
+                            spatial_idx=rec.pending_view_spatial_idx,
+                            src_box=compute_spatial_box(rec.pending_view_spatial_idx, self.cfg.grid_h, self.cfg.grid_w),
+                            k_blocks={},
+                            v_blocks={},
+                            key_proto=proto_v,
+                            segment_idx=self.current_segment_idx,
+                        )
+                        rec.views.append(new_vw)
+                        rec._pending_view_target = new_vw
+                        self.telemetry["multiview_cross_seg_captures"] = (
+                            int(self.telemetry["multiview_cross_seg_captures"]) + 1
+                        )
+                    else:
+                        rec._pending_view_target = None
             if rec._pending_view_target is not None:
                 rec._pending_view_target.k_blocks[block_idx] = k_sl_v
                 rec._pending_view_target.v_blocks[block_idx] = v_sl_v
@@ -955,11 +1071,28 @@ class EntityBank:
             cand.best_v[block_idx] = v_slice
             cand.best_spatial_idx = cand.pending_spatial_idx
             cand.best_global_frame = cand.pending_global_frame
+            if self.cfg.use_looped_readiness and block_idx == mid_feat_blk and self._sink_mid_v is not None:
+                if cand.pending_global_frame == 0:
+                    cand.sink_novelty = 0.5
+                else:
+                    v_cand_m = F.normalize(v_slice[0].detach().float(), dim=-1).mean(dim=1)
+                    v_cand_m = F.normalize(v_cand_m, dim=-1).cpu()
+                    v_sink_m = self._sink_mid_v[cand.pending_spatial_idx.long().clamp(0, fs - 1)]
+                    cos_s = (v_cand_m * v_sink_m).sum(dim=-1).clamp(-1.0, 1.0)
+                    cand.sink_novelty = float((1.0 - cos_s).clamp(0.0, 1.0).mean().item())
             self.telemetry["clean_captures_recorded"] = int(self.telemetry["clean_captures_recorded"]) + 1
             # If already promoted intra-segment, update or append diverse view on live bank copy
             if cand.promoted_entity_id is not None and cand.promoted_entity_id in self.entities:
                 rec = self.entities[cand.promoted_entity_id]
-                new_box = compute_spatial_box(cand.best_spatial_idx, self.cfg.grid_h, self.cfg.grid_w)
+                rec.sink_novelty = cand.sink_novelty
+                if cand.best_contour_map is not None:
+                    rec.contour_map = cand.best_contour_map
+                new_box = compute_spatial_box(
+                    cand.best_spatial_idx,
+                    self.cfg.grid_h,
+                    self.cfg.grid_w,
+                    trim_q=0.10 if self.cfg.use_looped_readiness else 0.0,
+                )
                 if self.cfg.max_views_per_entity <= 1 or not rec.views:
                     rec.spatial_idx = cand.best_spatial_idx
                     rec.src_box = new_box
@@ -1020,7 +1153,8 @@ class EntityBank:
                 # Protect recurring foreground subjects: do not let a lower-priority newborn prop
                 # displace an already-active higher-priority recurring character!
                 cand_fg = (0.85 + 0.15 * cand.fg_focus) if self.cfg.use_looped_readiness else 1.0
-                cand_prio = float(cand.role_priority * cand_fg)
+                cand_nov = (0.5 + float(cand.sink_novelty)) if self.cfg.use_looped_readiness else 1.0
+                cand_prio = float(cand.role_priority * cand_fg * cand_nov)
                 if len(self.active_ids) >= max_slots:
                     min_active_prio = min(self._entity_priority(self.entities[aid], 1.0) for aid in self.active_ids)
                     if cand_prio <= min_active_prio:
@@ -1028,7 +1162,12 @@ class EntityBank:
 
                 eid = self._next_entity_id
                 self._next_entity_id += 1
-                src_box = compute_spatial_box(cand.best_spatial_idx, self.cfg.grid_h, self.cfg.grid_w)
+                src_box = compute_spatial_box(
+                    cand.best_spatial_idx,
+                    self.cfg.grid_h,
+                    self.cfg.grid_w,
+                    trim_q=0.10 if self.cfg.use_looped_readiness else 0.0,
+                )
                 rec = EntityRecord(
                     entity_id=eid,
                     name=cand.name,
@@ -1046,10 +1185,13 @@ class EntityBank:
                     src_box=src_box,
                     target_box=src_box if self.cfg.auto_2d_reanchor else None,
                     fg_focus=cand.fg_focus,
+                    sink_novelty=cand.sink_novelty,
                     role_priority=cand.role_priority,
                     active_segment_count=1,
+                    contour_map=cand.best_contour_map,
                     cur_token_indices=list(cand.token_indices),
                 )
+                self._cached_ent_log_bias = None
                 # Populate View-0 prototype so future segments can accurately measure view diversity
                 if 0 in rec.k_blocks and rec.views:
                     rec.views[0].key_proto = F.normalize(rec.k_blocks[0].float().mean(dim=1).flatten().cpu(), dim=0)
@@ -1126,9 +1268,16 @@ class EntityBank:
                 quota=0,
                 number=cand.number,
                 gender_hint=cand.gender_hint,
-                src_box=compute_spatial_box(cand.best_spatial_idx, self.cfg.grid_h, self.cfg.grid_w),
+                src_box=compute_spatial_box(
+                    cand.best_spatial_idx,
+                    self.cfg.grid_h,
+                    self.cfg.grid_w,
+                    trim_q=0.10 if self.cfg.use_looped_readiness else 0.0,
+                ),
                 fg_focus=cand.fg_focus,
+                sink_novelty=cand.sink_novelty,
                 role_priority=cand.role_priority,
+                contour_map=cand.best_contour_map,
             )
             if 0 in rec.k_blocks and rec.views:
                 rec.views[0].key_proto = F.normalize(rec.k_blocks[0].float().mean(dim=1).flatten().cpu(), dim=0)
@@ -1285,6 +1434,7 @@ class EntityBank:
 
         k_parts, v_parts, t_parts, s_parts = [], [], [], []
         ent_slices: List[Tuple[int, int, Optional[Tuple[int, int, int, int]]]] = []
+        slice_eids: List[int] = []
         cursor = 0
 
         for slot_offset, eid in enumerate(self.active_ids):
@@ -1355,9 +1505,12 @@ class EntityBank:
 
             if cursor > ent_start:
                 ent_slices.append((ent_start, cursor, rec.target_box))
+                slice_eids.append(eid)
 
         if not k_parts:
+            self._last_active_slice_eids = []
             return None
+        self._last_active_slice_eids = slice_eids
         return (
             torch.cat(k_parts, dim=1),
             torch.cat(v_parts, dim=1),
@@ -1365,6 +1518,39 @@ class EntityBank:
             torch.cat(s_parts, dim=0),
             ent_slices,
         )
+
+    def get_cached_ent_log_bias(
+        self,
+        gen_frame: int,
+        n_ent: int,
+        ent_slices: Sequence[Tuple[int, int, Optional[Tuple[int, int, int, int]]]],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return chunk-cached `[1, 1, gen_frame*fs, n_ent]` soft contour ownership log-bias (built once per chunk)."""
+        slice_eids = tuple(self._last_active_slice_eids[: len(ent_slices)])
+        cache_key = (int(gen_frame), int(n_ent), tuple(ent_slices), slice_eids, str(device))
+        if self._cached_ent_log_bias is not None and self._cached_ent_log_bias[0] == cache_key:
+            return self._cached_ent_log_bias[1]
+
+        ent_contour_slices: List[
+            Tuple[int, int, Optional[torch.Tensor], Optional[Tuple[int, int, int, int]]]
+        ] = []
+        for idx, (s0, s1, box) in enumerate(ent_slices):
+            eid = slice_eids[idx] if idx < len(slice_eids) else None
+            rec = self.entities.get(eid) if eid is not None else None
+            c_map = None if (rec is None or rec.manual_target_box) else rec.contour_map
+            ent_contour_slices.append((s0, s1, c_map, box))
+
+        log_bias = build_soft_contour_ent_log_bias(
+            gen_frame=gen_frame,
+            n_ent=n_ent,
+            ent_contour_slices=ent_contour_slices,
+            grid_h=self.cfg.grid_h,
+            grid_w=self.cfg.grid_w,
+            device=device,
+        )
+        self._cached_ent_log_bias = (cache_key, log_bias)
+        return log_bias
 
     def get_active_entity_kv(
         self,

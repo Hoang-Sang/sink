@@ -312,7 +312,8 @@ class TestUnifiedPipeline(unittest.TestCase):
     def test_looped_readiness_preserves_bridge_frame_and_masks_sink_at_t1000(self) -> None:
         """Immediate pre-switch frame tk-1 stays 100% intact; K_sink masks conflicted patches at t=1000 only."""
         fs = 16
-        cfg = EntitySinkConfig.looped_readiness_default(
+        # 1. Verify legacy binary eviction mode still preserves bridge frame tk-1 and drops exact tokens
+        cfg_bin = EntitySinkConfig.looped_readiness_default(
             c_max=6 * fs,
             frame_seqlen=fs,
             grid_h=4,
@@ -325,8 +326,9 @@ class TestUnifiedPipeline(unittest.TestCase):
             m_min=2,
             m_max=8,
             probe_layers=(0,),
+            use_continuous_switch_attenuation=False,
         )
-        bank = EntityBank(cfg, num_blocks=1)
+        bank = EntityBank(cfg_bin, num_blocks=1)
         bank.reset()
         bank._switch_rho = 0.5
         self.assertGreaterEqual(bank._looped_evict_frac(0), 0.08)
@@ -359,8 +361,6 @@ class TestUnifiedPipeline(unittest.TestCase):
         v = torch.randn(1, 2 * fs, 2, 48)
         grid_sizes = torch.tensor([[2, 4, 4]], dtype=torch.long)
 
-        # Step 0 (t=1000): 1 sink frame + 3 pre-switch local frames (f3, f4, f5) + 2 new frames (f6, f7).
-        # Bridge frame f5 (16 tokens) is 100% preserved; K_sink (1f) and older f3,f4 (2f) each drop n_drop0 tokens.
         bank.current_step_idx = 0
         m0 = bank.get_looped_local_evict_mask(torch.device("cpu"))
         self.assertIsNotNone(m0)
@@ -370,7 +370,6 @@ class TestUnifiedPipeline(unittest.TestCase):
         expected_t1000 = (fs - n_drop0) + 2 * (fs - n_drop0) + fs + 2 * fs
         self.assertEqual(bank.telemetry["max_active_kv_tokens"], expected_t1000)
 
-        # Step 1 (t=750): K_sink is 100% restored (16), bridge f5 is 100% preserved (16), older f3,f4 drop n_drop1.
         bank.current_step_idx = 1
         m1 = bank.get_looped_local_evict_mask(torch.device("cpu"))
         self.assertIsNotNone(m1)
@@ -380,12 +379,184 @@ class TestUnifiedPipeline(unittest.TestCase):
         expected_t750 = fs + 2 * (fs - n_drop1) + fs + 2 * fs
         self.assertEqual(bank.telemetry["max_active_kv_tokens"], expected_t750)
 
-        # Step 2 (t=500): zero eviction -> full 6*fs window
         bank.current_step_idx = 2
         self.assertIsNone(bank.get_looped_local_evict_mask(torch.device("cpu")))
         bank.telemetry["max_active_kv_tokens"] = 0
         attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank, block_idx=0)
         self.assertEqual(bank.telemetry["max_active_kv_tokens"], 6 * fs)
+
+        # 2. Verify NEW default continuous self-calibrated attenuation keeps ALL 6*fs tokens (no binary drop)
+        #    and fires continuous_switch_attn_calls on step 0 & 1, turning off cleanly on step 2.
+        cfg_cont = EntitySinkConfig.looped_readiness_default(
+            c_max=6 * fs,
+            frame_seqlen=fs,
+            grid_h=4,
+            grid_w=4,
+            sink_frames=1,
+            local_attn_size=6,
+            rope_max_frames=16,
+            rope_mode="relativistic",
+            b_ent=8,
+            m_min=2,
+            m_max=8,
+            probe_layers=(0,),
+        )
+        self.assertTrue(cfg_cont.use_continuous_switch_attenuation)
+        self.assertTrue(cfg_cont.use_soft_contour_lse_gating)
+        bank_c = EntityBank(cfg_cont, num_blocks=1)
+        bank_c.reset()
+        bank_c._switch_pred_seed = seed
+        bank_c._switch_live_seed = seed
+        bank_c.readiness_blocks_remaining = 1
+        bank_c.note_switch_frame(6)
+
+        bank_c.current_step_idx = 0
+        out0, _ = attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank_c, block_idx=0)
+        self.assertEqual(bank_c.telemetry["max_active_kv_tokens"], 6 * fs)
+        self.assertEqual(bank_c.telemetry["continuous_switch_attn_calls"], 1)
+        self.assertTrue(torch.isfinite(out0).all())
+
+        bank_c.current_step_idx = 1
+        out1, _ = attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank_c, block_idx=0)
+        self.assertEqual(bank_c.telemetry["continuous_switch_attn_calls"], 2)
+        self.assertTrue(torch.isfinite(out1).all())
+
+        bank_c.current_step_idx = 2
+        self.assertIsNone(bank_c.get_looped_conflict_field(torch.device("cpu")))
+        out2, _ = attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank_c, block_idx=0)
+        self.assertEqual(bank_c.telemetry["continuous_switch_attn_calls"], 2)
+        self.assertTrue(torch.isfinite(out2).all())
+
+    def test_split_lse_attention_and_logit_std_exact_equivalence(self) -> None:
+        """Verify Split FlashAttn + Online LSE-Merge and algebraic logit std match dense reference exactly."""
+        import torch.nn.functional as F
+        from entity_sink.rope_ragged import build_soft_contour_ent_log_bias
+        from wan.modules.attention import compute_head_logit_std, split_lse_attention
+
+        torch.manual_seed(123)
+        b, h, d = 1, 4, 32
+        l_q, l_base, l_ent = 32, 64, 12
+        q = torch.randn(b, l_q, h, d)
+        k_base = torch.randn(b, l_base, h, d)
+        v_base = torch.randn(b, l_base, h, d)
+        k_ent = torch.randn(b, l_ent, h, d)
+        v_ent = torch.randn(b, l_ent, h, d)
+
+        # 1. Exact algebraic head logit std vs brute-force dense QK^T / sqrt(d)
+        sigma_alg = compute_head_logit_std(q, k_base)  # [B, H, 1, 1]
+        dense_logits = torch.matmul(q.transpose(1, 2), k_base.transpose(1, 2).transpose(-2, -1)) / (d ** 0.5)
+        sigma_ref = dense_logits.std(dim=(-2, -1), correction=0).view(b, h, 1, 1)
+        self.assertLess(float((sigma_alg - sigma_ref).abs().max().item()), 1e-5)
+
+        # 2. Split-LSE with continuous soft contour ownership weights vs full dense SDPA
+        c1 = torch.zeros(16); c1[:6] = 0.9
+        c2 = torch.zeros(16); c2[10:] = 0.85
+        ent_bias = build_soft_contour_ent_log_bias(
+            gen_frame=2, n_ent=l_ent, ent_contour_slices=[(0, 6, c1, None), (6, 12, c2, None)], grid_h=4, grid_w=4
+        )
+        out_split = split_lse_attention(q, k_base, v_base, k_ent, v_ent, ent_log_bias=ent_bias, tile_q=16)
+
+        k_full = torch.cat([k_base, k_ent], dim=1)
+        v_full = torch.cat([v_base, v_ent], dim=1)
+        full_bias = torch.cat([torch.zeros(1, 1, l_q, l_base), ent_bias], dim=-1)
+        out_ref = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k_full.transpose(1, 2), v_full.transpose(1, 2), attn_mask=full_bias
+        ).transpose(1, 2)
+        self.assertLess(float((out_split - out_ref).abs().max().item()), 1e-5)
+
+        # 3. Split-LSE with hard -inf masked rows must match full SDPA with zero NaNs
+        hard_bias = torch.full((1, 1, l_q, l_ent), float("-inf"))
+        hard_bias[:, :, :8, :6] = 0.0
+        out_split_hard = split_lse_attention(q, k_base, v_base, k_ent, v_ent, ent_log_bias=hard_bias, tile_q=16)
+        full_hard = torch.cat([torch.zeros(1, 1, l_q, l_base), hard_bias], dim=-1)
+        out_ref_hard = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k_full.transpose(1, 2), v_full.transpose(1, 2), attn_mask=full_hard
+        ).transpose(1, 2)
+        self.assertTrue(torch.isfinite(out_split_hard).all())
+        self.assertLess(float((out_split_hard - out_ref_hard).abs().max().item()), 1e-5)
+
+    def test_sink_novelty_and_threshold_free_multiview_refresh(self) -> None:
+        """Verify Sink-Novelty demotes static Frame-0 walls and dual-view refreshes even with identical Block-0 K."""
+        from tests.test_entity_sink import _MockTokenizer
+
+        fs = 16
+        cfg = EntitySinkConfig.looped_readiness_default(
+            c_max=6 * fs,
+            frame_seqlen=fs,
+            grid_h=4,
+            grid_w=4,
+            sink_frames=1,
+            local_attn_size=6,
+            rope_max_frames=16,
+            b_ent=12,
+            m_min=2,
+            m_max=6,
+            probe_layers=(0,),
+            max_active_entities=2,
+            max_views_per_entity=2,
+        )
+        bank = EntityBank(cfg, num_blocks=1)
+        tok = _MockTokenizer()
+
+        p0 = "A street artist paints a mural."
+        p1 = "The street artist waves in front of the mural."
+        ids0, _ = tok([p0], return_mask=True)
+        ids1, _ = tok([p1], return_mask=True)
+        l0, l1 = int(ids0.shape[1]), int(ids1.shape[1])
+
+        def _emb(text, l_len):
+            words = text.lower().split()
+            e = torch.zeros(1, l_len, 16)
+            for idx in range(min(len(words), l_len)):
+                g = torch.Generator().manual_seed(abs(hash(words[idx].strip(".,"))) % (2**31))
+                e[0, idx] = torch.randn(16, generator=g)
+            return e
+
+        bank.begin_segment(0, p0, _emb(p0, l0), l0, tok)
+        # Give "street artist" strong CA on patches 0..4 (frame 1) and "mural" on patches 10..15 (frame 1)
+        ca0 = torch.zeros(1, 2 * fs, l0)
+        for c in bank.candidates:
+            if "artist" in c.name.lower():
+                ca0[0, fs : fs + 5, c.token_indices] = 5.0
+            elif "mural" in c.name.lower():
+                ca0[0, fs + 10 : fs + 16, c.token_indices] = 5.0
+        bank.probe_active = True
+        bank.record_cross_attn(0, ca0)
+        bank.finalize_block_probe(num_frames=2, block_start_frame=0)
+        bank.probe_active = False
+
+        # Frame 0 V = +1 everywhere; Frame 1 V: artist patches flipped to -1 (moving!), mural patches stay +1 (static!)
+        k_clean = torch.ones(1, 2 * fs, 2, 16)
+        v_clean = torch.ones(1, 2 * fs, 2, 16)
+        v_clean[0, fs : fs + 5] = -1.0
+        bank.capture_clean_pass = True
+        bank.capture_clean_block_kv(0, k_clean, v_clean)
+        bank.capture_clean_pass = False
+        bank.clear_pending_captures()
+        bank.maybe_activate_intra_segment(local_window_start_frame=4)
+
+        artist_rec = next(r for r in bank.entities.values() if "artist" in r.name.lower())
+        mural_rec = next(r for r in bank.entities.values() if "mural" in r.name.lower())
+        # Moving actor has high Sink-Novelty (~1.0), static wall has near-zero Sink-Novelty (~0.0)
+        self.assertGreater(artist_rec.sink_novelty, 0.8)
+        self.assertLess(mural_rec.sink_novelty, 0.1)
+        self.assertGreater(bank._entity_priority(artist_rec), bank._entity_priority(mural_rec))
+
+        # Segment 1: even with IDENTICAL Block-0 keys (cos = 1.0!), threshold-free dual-view MUST capture View 2!
+        bank.begin_segment(1, p1, _emb(p1, l1), l1, tok)
+        ca1 = torch.zeros(1, 2 * fs, l1)
+        if artist_rec.cur_token_indices:
+            ca1[0, fs : fs + 5, artist_rec.cur_token_indices] = 5.0
+        bank.probe_active = True
+        bank.record_cross_attn(0, ca1)
+        bank.finalize_block_probe(num_frames=2, block_start_frame=6)
+        bank.probe_active = False
+        bank.capture_clean_pass = True
+        bank.capture_clean_block_kv(0, torch.ones(1, 2 * fs, 2, 16), torch.ones(1, 2 * fs, 2, 16))
+        bank.capture_clean_pass = False
+        bank.clear_pending_captures()
+        self.assertEqual(len(artist_rec.views), 2)
+        self.assertGreaterEqual(int(bank.telemetry["multiview_cross_seg_captures"]), 1)
 
     def test_entity_protection_auto_reanchor_and_cross_seg_multiview(self) -> None:
         """Primary subjects must never be evicted by one-off props; region mask & multi-view must fire."""
