@@ -450,6 +450,9 @@ class CausalWanSelfAttention(nn.Module):
             and any(box is not None for _, _, box in ent_slices_used)
         )
         if use_region_mask:
+            entity_bank.telemetry["region_mask_active_calls"] = (
+                int(entity_bank.telemetry.get("region_mask_active_calls", 0)) + 1
+            )
             attn_mask = build_region_gated_attn_mask(
                 gen_frame=gen_frame,
                 n_sink=n_sink_used,

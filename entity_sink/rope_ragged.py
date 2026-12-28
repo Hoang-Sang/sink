@@ -148,6 +148,33 @@ def remap_spatial_indices(
     return h_new * grid_w + w_new
 
 
+def translate_spatial_indices(
+    spatial_idx: torch.Tensor,
+    src_box: tuple[int, int, int, int],
+    tgt_box: tuple[int, int, int, int],
+    grid_h: int = 30,
+    grid_w: int = 52,
+    mirror_x: bool = False,
+) -> torch.Tensor:
+    """Aspect-preserving centroid translation from `src_box` to `tgt_box` (prevents face/body stretching)."""
+    if spatial_idx.numel() == 0:
+        return spatial_idx.long()
+
+    sy1, sx1, sy2, sx2 = src_box
+    ty1, tx1, ty2, tx2 = tgt_box
+    dy = int(round(0.5 * (ty1 + ty2) - 0.5 * (sy1 + sy2)))
+    dx = int(round(0.5 * (tx1 + tx2) - 0.5 * (sx1 + sx2)))
+
+    s = spatial_idx.long()
+    h = (s // grid_w).clamp(0, grid_h - 1)
+    w = (s % grid_w).clamp(0, grid_w - 1)
+    if mirror_x:
+        w = (sx1 + sx2) - w
+    h_new = (h + dy).clamp(0, grid_h - 1)
+    w_new = (w + dx).clamp(0, grid_w - 1)
+    return h_new * grid_w + w_new
+
+
 def build_region_gated_attn_mask(
     gen_frame: int,
     n_sink: int,

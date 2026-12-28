@@ -80,6 +80,7 @@ class NounSpan:
     end_char: int
     number: str = "Sing"       # "Sing" | "Plur"
     gender_hint: str = "unk"   # "masc" | "fem" | "unk"
+    role_priority: float = 1.0 # 1.0=subject/agent, 0.8=direct obj, 0.6=accessory, 0.25=locative/partitive
 
 
 def clean_prompt(text: str) -> str:
@@ -103,11 +104,151 @@ def _get_spacy_nlp():
     return _SPACY_NLP
 
 
+_LOCATIVE_OR_PARTITIVE_PREPS = {
+    "in", "on", "at", "into", "onto", "of", "from", "through", "under", "over",
+    "above", "below", "beneath", "behind", "beside", "against", "along", "across",
+    "around", "toward", "towards", "near", "inside", "outside", "upon", "between",
+    "among", "amid", "beyond", "down", "up",
+}
+_ACCESSORY_PREPS = {"with", "holding", "wearing", "carrying", "bearing"}
+
+_ADJECTIVE_LY_WHITELIST = {
+    "scaly", "ghostly", "friendly", "elderly", "lonely", "lovely", "lively",
+    "curly", "chilly", "burly", "ugly", "holy", "silly", "jolly", "stately",
+    "beastly", "prickly", "wrinkly", "bubbly", "cuddly", "sparkly", "crinkly",
+    "belly", "jelly", "lily", "alley", "family", "butterfly", "firefly",
+    "dragonfly", "early", "hilly", "woolly", "oily", "surly", "gnarly", "pearly",
+}
+_BARE_ADJ_NOT_NOUN = {
+    "small", "large", "big", "little", "tiny", "huge", "tall", "short", "long",
+    "old", "young", "new", "ancient", "modern", "bright", "dark", "dim", "pale",
+    "deep", "wide", "narrow", "thick", "thin", "heavy", "light", "soft", "hard",
+    "warm", "cold", "cool", "hot", "dry", "wet", "clean", "dirty", "messy",
+    "busy", "quiet", "calm", "empty", "full", "open", "closed", "free", "clear",
+    "translucent", "transparent", "colorful", "vibrant", "glowing", "shimmering",
+    "sparkling", "kind", "gentle", "stern", "wise", "curious", "shy", "brave",
+    "happy", "sad", "angry", "tired", "lonely", "lost", "hidden", "secret",
+    "mysterious", "famous", "legendary", "renowned", "charismatic", "patient",
+    "determined", "spare", "extra", "single", "double", "final", "first", "last",
+    "next", "other", "same", "own", "real", "true", "pure", "fresh", "sweet",
+    "sour", "bitter", "sharp", "blunt", "smooth", "rough", "flat", "round",
+    "square", "red", "blue", "green", "yellow", "orange", "purple", "pink",
+    "white", "black", "gray", "grey", "brown", "gold", "golden", "silver",
+    "sorrowful", "agape", "unreadable", "harmless", "triumphant", "collaborative",
+}
+
+_COMMON_VERBS_AND_PARTICIPLES = {
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had",
+    "do", "does", "did", "could", "will", "would", "may", "might", "must",
+    "depicts", "wanders", "notices", "adds", "bobs", "continues", "remains",
+    "freezes", "appears", "emerges", "stops", "rolls", "gives", "shows",
+    "smiles", "laughs", "walks", "runs", "flies", "glides", "stands", "sits",
+    "holds", "watches", "looks", "turns", "points", "reaches", "offers",
+    "takes", "places", "waves", "chants", "flaps", "floats", "bursts", "pats",
+    "sneezes", "plays", "dances", "sings", "joins", "enters", "studies",
+    "pets", "strokes", "sips", "checkmates", "shakes", "scoops", "moves",
+    "hovers", "begins", "starts", "tries", "lets", "gets", "becomes", "seems",
+    "feels", "hears", "sees", "finds", "discovers", "uncovers", "approaches",
+    "interrupts", "visits", "observes", "copies", "photobombs", "defends",
+    "admires", "shares", "extracts", "monitors", "whirs", "drills", "scans",
+    "extends", "checks", "pauses", "hesitates", "eats", "nods", "speaks",
+    "kneels", "pries", "fades", "squeaks", "saunters", "smirks", "raises",
+    "closes", "opens", "winks", "wags", "twirls", "circles", "flicks",
+    "dapples", "filters", "darts", "casts", "reflects", "echoes", "sinks",
+    "passes", "beams", "chews", "calls", "asks", "explains", "listens",
+    "scrutinizes", "softens", "works", "practices", "levitates", "flips",
+    "sends", "forms", "grows", "clanks", "dwarfs", "stacks", "peeks", "licks",
+    "towers", "completes", "trembles", "drifts", "engages", "pretends",
+    "gathers", "applauds", "roars", "grins",
+    "stand", "swim", "walk", "sit", "run", "fly", "glide", "practice", "work",
+    "perform", "laugh", "watch", "look", "drill", "collect", "admire", "share",
+    "trapped", "dressed", "huddled", "perched", "shaped", "known", "filled",
+    "lit", "used", "made", "covered", "surrounded", "painted", "brightened",
+    "completed", "interrupted", "approached", "visited", "observed", "copied",
+    "photobombed", "surprised", "startled", "alerted", "guided", "engrossed",
+    "wide", "agape", "sorrowful", "nearly", "almost", "now", "already", "together",
+}
+
+# Modifiers that do NOT define distinct contrasting entities (e.g. "small child" vs "small, curious child")
+_NON_CONTRASTING_MODS = _DETERMINERS | {
+    "in", "with", "of", "on", "at", "by", "wearing", "holding", "and", "or",
+    "small", "little", "large", "big", "curious", "happy", "smiling", "stern",
+    "lost", "looking", "young", "lone", "famous", "majestic", "giant", "tiny",
+    "bright", "colorful", "vibrant", "completed", "collaborative", "new",
+    "once", "gray", "busy", "ancient", "dusty", "dark", "abandoned", "dimly",
+    "lit", "empty", "sunlit", "quiet", "vast", "dense", "nearby", "distant",
+    "friendly", "sleek", "wise", "shy", "tired", "patient", "determined",
+}
+
+
+def _is_verb_or_adverb_stop(word_low: str, has_collected_noun: bool, next_word_low: Optional[str] = None) -> bool:
+    if word_low in _COMMON_VERBS_AND_PARTICIPLES:
+        return True
+    if word_low.endswith("ly") and len(word_low) > 4 and word_low not in _ADJECTIVE_LY_WHITELIST:
+        return True
+    # Present participle after a noun head ("player practicing", "mouse building a castle", "diver exploring")
+    if has_collected_noun and "-" not in word_low and word_low.endswith("ing") and len(word_low) > 4:
+        noun_ing = {"king", "ring", "wing", "thing", "string", "spring", "ceiling", "railing", "clothing", "lighting", "morning", "evening"}
+        if word_low not in noun_ing:
+            # Words like "building"/"painting" act as participles when followed by a determiner or preposition
+            if word_low in ("building", "painting", "drawing", "carving"):
+                if next_word_low in _DETERMINERS or next_word_low in _LOCATIVE_OR_PARTITIVE_PREPS:
+                    return True
+            else:
+                return True
+    return False
+
+
+def _role_priority_from_prev(prev_word: Optional[str], at_sentence_start: bool) -> float:
+    if at_sentence_start or prev_word is None:
+        return 1.0
+    pw = prev_word.lower()
+    if pw in ("by", "and", "when", "while", "as", "where"):
+        return 1.0
+    if pw in _LOCATIVE_OR_PARTITIVE_PREPS:
+        return 0.25
+    if pw in _ACCESSORY_PREPS:
+        return 0.60
+    return 0.80
+
+
+def is_same_entity_span(
+    cand_name: str,
+    cand_head: str,
+    existing_name: str,
+    existing_head: str,
+    dedup_by_full_name: bool = True,
+) -> bool:
+    """Return True if candidate span refers to the same entity as `existing_name`.
+
+    Prevents descriptive re-phrasings ("small child" vs "small, curious child") from
+    spawning duplicate entities while preserving genuinely contrasting same-head pairs
+    ("woman in red" vs "woman in blue", "young basketball player" vs "retired player").
+    """
+    cn = cand_name.strip().lower()
+    en = existing_name.strip().lower()
+    if cn == en:
+        return True
+    ch = cand_head.strip().lower()
+    eh = existing_head.strip().lower()
+    if ch != eh:
+        return False
+    if not dedup_by_full_name:
+        return True
+
+    c_words = {w for w in re.findall(r"[a-z]+", cn) if w != ch and w not in _NON_CONTRASTING_MODS}
+    e_words = {w for w in re.findall(r"[a-z]+", en) if w != eh and w not in _NON_CONTRASTING_MODS}
+    # If either side has no contrasting modifiers, or one is a subset of the other -> same entity!
+    if not c_words or not e_words or c_words.issubset(e_words) or e_words.issubset(c_words):
+        return True
+    return False
+
+
 def extract_noun_chunks(
     cleaned_text: str,
     boilerplate_nouns: Sequence[str] = (),
 ) -> List[NounSpan]:
-    """Extract candidate foreground entity noun phrases with exact character spans."""
+    """Extract candidate foreground entity noun phrases with exact character spans and role priority."""
     boilerplate = {b.lower() for b in boilerplate_nouns}
     nlp = _get_spacy_nlp()
     spans: List[NounSpan] = []
@@ -115,7 +256,6 @@ def extract_noun_chunks(
     if nlp is not None:
         doc = nlp(cleaned_text)
         for chunk in doc.noun_chunks:
-            # Trim leading determiner/pronoun tokens so coreference/matching focuses on entity head
             toks = [t for t in chunk if t.pos_ not in ("DET", "PRON")]
             if not toks:
                 continue
@@ -128,6 +268,23 @@ def extract_noun_chunks(
             if phrase and len(phrase) >= 2:
                 num_vals = chunk.root.morph.get("Number")
                 num_str = num_vals[0] if num_vals else ("Plur" if chunk.root.tag_ in ("NNS", "NNPS") else "Sing")
+                dep = chunk.root.dep_
+                if dep in ("nsubj", "nsubjpass"):
+                    rprio = 1.0
+                elif dep == "pobj":
+                    prep_low = chunk.root.head.lemma_.lower()
+                    if prep_low == "by":
+                        rprio = 1.0
+                    elif prep_low in _ACCESSORY_PREPS:
+                        rprio = 0.60
+                    elif prep_low in _LOCATIVE_OR_PARTITIVE_PREPS:
+                        rprio = 0.25
+                    else:
+                        rprio = 0.70
+                elif dep in ("dobj", "attr", "conj"):
+                    rprio = 0.85
+                else:
+                    rprio = 0.65
                 spans.append(NounSpan(
                     text=phrase,
                     head=head_lower,
@@ -135,57 +292,89 @@ def extract_noun_chunks(
                     end_char=end_char,
                     number=num_str,
                     gender_hint=infer_gender_hint(head_lower),
+                    role_priority=rprio,
                 ))
         if spans:
             return _deduplicate_spans(spans)
 
-    # Deterministic lightweight fallback when spaCy en_core_web_sm is unavailable
-    # Looks for "(det) + 0..3 modifiers + noun head" sequences split around prepositions/verbs.
-    stopwords = _DETERMINERS | _PRONOUN_COREREF_TRIGGERS | {
-        "in", "on", "at", "by", "with", "from", "to", "into", "onto", "of", "for",
-        "and", "or", "but", "is", "are", "was", "were", "be", "been", "being",
-        "has", "have", "had", "as", "next", "near", "over", "under", "through",
-        "beside", "behind", "across", "along", "around", "toward", "towards",
-        "who", "which", "that", "while", "when", "where", "then", "now", "not",
-        "after", "before", "only", "still", "very", "also", "against", "between",
+    # Deterministic punctuation-aware English fallback when spaCy en_core_web_sm is unavailable.
+    # Never crosses sentence/clause punctuation (. ! ? ; :) or finite verbs/participles/adverbs.
+    stopwords = _DETERMINERS | _PRONOUN_COREREF_TRIGGERS | _LOCATIVE_OR_PARTITIVE_PREPS | _ACCESSORY_PREPS | {
+        "and", "or", "but", "who", "which", "that", "while", "when", "where",
+        "how", "what", "why", "whose", "whom",
+        "then", "now", "not", "after", "before", "only", "still", "very", "also",
+        "as", "by", "for", "to", "both", "all", "each", "than", "so", "just",
     }
-    verb_like = {
-        "plays", "playing", "dances", "walks", "walking", "sings", "singing",
-        "sits", "sitting", "stands", "standing", "looks", "looking", "smiles",
-        "joins", "joining", "enters", "entering", "kneading", "contemplating", "adjusting",
-        "studying", "studies", "pets", "petting", "strokes", "stroking", "sips", "sipping",
-        "checkmates", "laughs", "shakes", "holds", "holding", "watching", "watches",
-        "peering", "scoops", "move", "moves", "moving", "hovers", "hovering",
-    }
-    matches = list(re.finditer(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", cleaned_text))
+    # Tokenize keeping punctuation so sentence and clause boundaries are strictly respected
+    tok_matches = list(re.finditer(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*|[.!?;:,]", cleaned_text))
     i = 0
-    while i < len(matches):
-        w_raw = matches[i].group(0)
-        w_low = w_raw.lower()
-        if w_low in _DETERMINERS:
+    while i < len(tok_matches):
+        tok_raw = tok_matches[i].group(0)
+        tok_low = tok_raw.lower()
+        if tok_low in _DETERMINERS:
+            # Determine grammatical role from immediately preceding token
+            prev_tok = tok_matches[i - 1].group(0) if i > 0 else None
+            at_sent_start = (prev_tok is None) or (prev_tok in ".!?;:")
+            rprio = _role_priority_from_prev(None if at_sent_start else prev_tok, at_sent_start)
+
             j = i + 1
-            kept = []
-            while j < len(matches) and len(kept) < 4:
-                nxt = matches[j].group(0)
-                nxt_l = nxt.lower()
-                if nxt_l in stopwords or nxt_l in verb_like:
+            kept: List[re.Match] = []
+            while j < len(tok_matches) and len(kept) < 4:
+                nxt_m = tok_matches[j]
+                nxt_raw = nxt_m.group(0)
+                nxt_l = nxt_raw.lower()
+                # Hard stop on sentence-ending punctuation
+                if nxt_raw in ".!?;:":
                     break
-                kept.append(matches[j])
+                # Allow comma ONLY inside coordinate adjectives ("small, curious child"), never before verbs/stops
+                if nxt_raw == ",":
+                    if not kept or (j + 1) >= len(tok_matches):
+                        break
+                    after_c = tok_matches[j + 1].group(0).lower()
+                    if after_c in ".!?;:," or after_c in stopwords or _is_verb_or_adverb_stop(after_c, has_collected_noun=True):
+                        break
+                    # Don't allow a comma after a possessive ("artist's guidance, adds")
+                    if any("'" in m.group(0) for m in kept):
+                        break
+                    j += 1
+                    continue
+                if nxt_l in stopwords:
+                    break
+                nxt_after = tok_matches[j + 1].group(0).lower() if (j + 1) < len(tok_matches) else None
+                if _is_verb_or_adverb_stop(nxt_l, has_collected_noun=(len(kept) >= 1), next_word_low=nxt_after):
+                    break
+                # Stop after possessive noun phrase if next token is a clause break or verb
+                if kept and kept[-1].group(0).endswith("'s"):
+                    kept.append(nxt_m)
+                    j += 1
+                    break
+                kept.append(nxt_m)
                 j += 1
+
+            # Strip trailing possessive-only or trailing verb/adjective debris
+            while kept and (kept[-1].group(0).lower() in _COMMON_VERBS_AND_PARTICIPLES or kept[-1].group(0).endswith("'s")):
+                kept.pop()
+
             if kept:
-                head_low = kept[-1].group(0).lower().rstrip("s") or kept[-1].group(0).lower()
-                if head_low not in boilerplate and kept[-1].group(0).lower() not in boilerplate:
+                raw_head = kept[-1].group(0).lower()
+                if raw_head.endswith("ies") and len(raw_head) > 4:
+                    head_low = raw_head[:-3] + "y"
+                elif raw_head.endswith("s") and not raw_head.endswith(("ss", "us", "is")) and len(raw_head) > 3:
+                    head_low = raw_head[:-1]
+                else:
+                    head_low = raw_head
+                if head_low not in boilerplate and raw_head not in boilerplate and raw_head not in _BARE_ADJ_NOT_NOUN and len(head_low) >= 2:
                     sc = kept[0].start()
                     ec = kept[-1].end()
-                    raw_head = kept[-1].group(0).lower()
-                    num_str = "Plur" if (raw_head.endswith("s") and not raw_head.endswith("ss") and len(raw_head) > 3) else "Sing"
+                    num_str = "Plur" if (raw_head.endswith("s") and not raw_head.endswith(("ss", "us", "is")) and len(raw_head) > 3) else "Sing"
                     spans.append(NounSpan(
-                        text=cleaned_text[sc:ec],
+                        text=cleaned_text[sc:ec].strip(" ,"),
                         head=head_low,
                         start_char=sc,
                         end_char=ec,
                         number=num_str,
                         gender_hint=infer_gender_hint(head_low),
+                        role_priority=rprio,
                     ))
                 i = j
                 continue
@@ -194,14 +383,16 @@ def extract_noun_chunks(
 
 
 def _deduplicate_spans(spans: List[NounSpan]) -> List[NounSpan]:
-    seen = set()
-    out = []
+    best_by_key: Dict[str, NounSpan] = {}
+    order: List[str] = []
     for sp in spans:
         key = sp.text.lower()
-        if key not in seen:
-            seen.add(key)
-            out.append(sp)
-    return out
+        if key not in best_by_key:
+            best_by_key[key] = sp
+            order.append(key)
+        elif sp.role_priority > best_by_key[key].role_priority:
+            best_by_key[key] = sp
+    return [best_by_key[k] for k in order]
 
 
 def _reconstruct_slow_offsets(cleaned_text: str, tokens: Sequence[str]) -> List[Tuple[int, int]]:
@@ -522,6 +713,7 @@ def allocate_bounded_quotas(
     m_max: int,
     eps: float = 1e-6,
     entity_max_tokens: Optional[Dict[int, int]] = None,
+    max_entities: Optional[int] = None,
 ) -> Tuple[Dict[int, int], List[int]]:
     """Bounded iso-attention-budget quota allocator strictly over shot-present entities (Section 4.5).
 
@@ -541,6 +733,8 @@ def allocate_bounded_quotas(
     )
 
     max_keep = max(1, b_ent // m_min)
+    if max_entities is not None and max_entities > 0:
+        max_keep = min(max_keep, int(max_entities))
     kept = ranked[:max_keep]
     demoted = ranked[max_keep:]
 

@@ -79,13 +79,27 @@ class EntitySinkConfig:
     looped_switch_blocks: int = 1            # Post-switch blocks applying noise-scheduled r(t)=(5,3,0,0) local eviction
     readiness_preserve_recent_frames: int = 1  # Keep immediate bridge frame (tk-1) 100% intact in K_local for smooth motion
     readiness_mask_sink_t1000: bool = True     # Mask conflicted foreground patches in K_sink at t=1000 only to stop Frame-0 snap-back
+    max_active_entities: int = 3               # Matches the 3 dedicated entity RoPE slots [S, S+1, S+2] (zero slot collisions)
+    min_candidate_role_priority: float = 0.55  # Filter low-salience locative/background phrases out of Entity Bank
 
-    # Extra tracking
+    # Extra tracking: abstract / static scene container nouns already anchored by K_sink
     boilerplate_nouns: Tuple[str, ...] = field(default=(
         "air", "moment", "background", "foreground", "frame", "scene", "atmosphere",
         "lighting", "light", "shadow", "shadows", "camera", "shot", "view", "angle",
-        "sound", "silence", "distance", "way", "time", "side", "end", "source",
-        "expression", "gesture", "picture", "tension", "afternoon", "day", "night",
+        "sound", "sounds", "silence", "noise", "distance", "way", "time", "side",
+        "end", "source", "expression", "gesture", "picture", "tension", "afternoon",
+        "day", "night", "morning", "evening", "detail", "work", "edge", "corner",
+        "surface", "sky", "horizon", "wall", "floor", "ceiling", "ground", "room",
+        "alley", "alleyway", "hallway", "street", "path", "trail", "field", "forest",
+        "park", "kitchen", "chamber", "gymnasium", "mansion", "studio", "classroom",
+        "boardroom", "apartment", "square", "cityscape", "landscape", "environment",
+        "setting", "location", "world", "sunlight", "torchlight", "darkness",
+        "water", "sea", "river", "wind", "rain", "snow", "smoke", "spark", "sparks",
+        "dust", "beam", "guidance", "pride", "relief", "approval", "validation",
+        "anxiety", "fear", "shock", "awe", "curiosity", "concentration",
+        "encouragement", "success", "mission", "encounter", "routine", "technique",
+        "advice", "word", "words", "pause", "flicker", "wave", "base", "row",
+        "spot", "place", "area", "space", "center", "top", "bottom", "front", "back",
     ))
 
     def validate(self) -> None:
@@ -117,6 +131,8 @@ class EntitySinkConfig:
             raise ValueError(
                 f"readiness_preserve_recent_frames must be >= 0, got {self.readiness_preserve_recent_frames}"
             )
+        if self.max_active_entities < 1:
+            raise ValueError(f"max_active_entities must be >= 1, got {self.max_active_entities}")
 
     @classmethod
     def spatial_default(cls, **overrides) -> "EntitySinkConfig":
@@ -147,6 +163,10 @@ class EntitySinkConfig:
             looped_switch_blocks=1,
             readiness_preserve_recent_frames=1,
             readiness_mask_sink_t1000=True,
+            auto_2d_reanchor=True,
+            region_mask_dilate=3,
+            max_active_entities=3,
+            min_candidate_role_priority=0.55,
         )
         defaults.update(overrides)
         return cls.spatial_default(**defaults)

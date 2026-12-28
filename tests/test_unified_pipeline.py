@@ -250,6 +250,8 @@ class TestUnifiedPipeline(unittest.TestCase):
                 self.assertEqual(es_lr.readiness_preserve_recent_frames, 1)
                 self.assertTrue(es_lr.readiness_mask_sink_t1000)
                 self.assertEqual(es_lr.looped_switch_blocks, 1)
+                self.assertTrue(es_lr.auto_2d_reanchor)
+                self.assertEqual(es_lr.max_active_entities, 3)
                 self.assertIsNone(_build_entity_config(cfg, "stock"))
 
     def test_seamless_chunked_vae_decode_no_mid_reset(self) -> None:
@@ -327,9 +329,9 @@ class TestUnifiedPipeline(unittest.TestCase):
         bank = EntityBank(cfg, num_blocks=1)
         bank.reset()
         bank._switch_rho = 0.5
-        self.assertGreaterEqual(bank._looped_evict_frac(0), 0.10)
-        self.assertLessEqual(bank._looped_evict_frac(0), 0.25)
-        self.assertAlmostEqual(bank._looped_evict_frac(1), 0.5 * bank._looped_evict_frac(0), places=6)
+        self.assertGreaterEqual(bank._looped_evict_frac(0), 0.08)
+        self.assertLessEqual(bank._looped_evict_frac(0), 0.20)
+        self.assertAlmostEqual(bank._looped_evict_frac(1), 0.4 * bank._looped_evict_frac(0), places=6)
 
         # Configure active switch readiness on switch frame 6
         seed = torch.zeros(fs)
@@ -384,6 +386,97 @@ class TestUnifiedPipeline(unittest.TestCase):
         bank.telemetry["max_active_kv_tokens"] = 0
         attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank, block_idx=0)
         self.assertEqual(bank.telemetry["max_active_kv_tokens"], 6 * fs)
+
+    def test_entity_protection_auto_reanchor_and_cross_seg_multiview(self) -> None:
+        """Primary subjects must never be evicted by one-off props; region mask & multi-view must fire."""
+        from entity_sink.rope_ragged import compute_spatial_box, translate_spatial_indices
+        from tests.test_entity_sink import _MockTokenizer
+
+        # 1. Aspect-preserving translation preserves exact face/object span
+        s_src = torch.tensor([0, 1, 4, 5], dtype=torch.long)  # 2x2 box at (0,0)-(1,1)
+        tr = translate_spatial_indices(s_src, (0, 0, 1, 1), (1, 1, 3, 3), grid_h=4, grid_w=4)
+        by1, bx1, by2, bx2 = compute_spatial_box(tr, grid_h=4, grid_w=4)
+        self.assertEqual((by2 - by1, bx2 - bx1), (1, 1))
+
+        # 2. Multi-segment bank test with Story-3-style prompts (no spaCy fallback)
+        fs = 16
+        cfg = EntitySinkConfig.looped_readiness_default(
+            c_max=6 * fs,
+            frame_seqlen=fs,
+            grid_h=4,
+            grid_w=4,
+            sink_frames=1,
+            local_attn_size=6,
+            rope_max_frames=16,
+            b_ent=12,
+            m_min=2,
+            m_max=6,
+            probe_layers=(0,),
+            max_active_entities=3,
+            max_views_per_entity=2,
+        )
+        bank = EntityBank(cfg, num_blocks=1)
+        tok = _MockTokenizer()
+
+        p0 = "A street artist in a paint-splattered jumpsuit is spray-painting a large, colorful mural on a brick wall in a city alleyway. The mural depicts an abstract cityscape."
+        p1 = "The street artist in the paint-splattered jumpsuit in the city alleyway is concentrating on a detail of the mural. A small, curious child holding a red balloon wanders into the alley."
+        p2 = "The street artist and the small child with the red balloon stand in the city alleyway. The artist offers a spare can of yellow spray paint."
+
+        def _fake_embeds(text):
+            ids, _ = tok([text], return_mask=True)
+            l = ids.shape[1]
+            # Give identical words deterministic vectors so persistence & birth novelty work cleanly
+            words = text.lower().split()
+            emb = torch.zeros(1, l, 16)
+            for idx in range(min(len(words), l)):
+                g = torch.Generator().manual_seed(abs(hash(words[idx].strip(".,"))) % (2**31))
+                emb[0, idx] = torch.randn(16, generator=g)
+            return emb, l
+
+        # Segment 0: capture street artist
+        e0, l0 = _fake_embeds(p0)
+        bank.begin_segment(0, p0, e0, l0, tok)
+        cand_names_0 = [c.name.lower() for c in bank.candidates]
+        self.assertIn("street artist", cand_names_0)
+        self.assertFalse(any("depicts" in n or "alley" in n for n in cand_names_0))
+        bank.probe_active = True
+        bank.record_cross_attn(0, torch.randn(1, 2 * fs, l0).abs())
+        bank.finalize_block_probe(num_frames=2, block_start_frame=0)
+        bank.probe_active = False
+        bank.capture_clean_pass = True
+        bank.capture_clean_block_kv(0, torch.ones(1, 2 * fs, 2, 16), torch.ones(1, 2 * fs, 2, 16))
+        bank.capture_clean_pass = False
+        bank.clear_pending_captures()
+        bank.maybe_activate_intra_segment(local_window_start_frame=4)
+
+        # Segment 1: child enters, street artist persists & turns around (orthogonal K -> View 2!)
+        e1, l1 = _fake_embeds(p1)
+        bank.begin_segment(1, p1, e1, l1, tok)
+        active_names_1 = [bank.entities[eid].name.lower() for eid in bank.active_ids]
+        self.assertIn("street artist", active_names_1)
+        self.assertLessEqual(len(bank.active_ids), 3)
+        # All active entities should already have auto_2d_reanchor target_box set!
+        for eid in bank.active_ids:
+            self.assertIsNotNone(bank.entities[eid].target_box)
+        bank.probe_active = True
+        bank.record_cross_attn(0, torch.randn(1, 2 * fs, l1).abs())
+        bank.finalize_block_probe(num_frames=2, block_start_frame=6)
+        bank.probe_active = False
+        bank.capture_clean_pass = True
+        # Opposite-sign keys simulate character turning from back-facing to front-facing
+        bank.capture_clean_block_kv(0, -torch.ones(1, 2 * fs, 2, 16), torch.ones(1, 2 * fs, 2, 16))
+        bank.capture_clean_pass = False
+        bank.clear_pending_captures()
+        bank.maybe_activate_intra_segment(local_window_start_frame=10)
+        self.assertGreaterEqual(int(bank.telemetry["multiview_cross_seg_captures"]), 1)
+
+        # Segment 2: spare can enters, BOTH street artist AND child MUST remain protected!
+        e2, l2 = _fake_embeds(p2)
+        bank.begin_segment(2, p2, e2, l2, tok)
+        active_names_2 = [bank.entities[eid].name.lower() for eid in bank.active_ids]
+        self.assertIn("street artist", active_names_2)
+        self.assertTrue(any("child" in n for n in active_names_2))
+        self.assertLessEqual(len(bank.active_ids), 3)
 
     def test_block_schedule_validation(self) -> None:
         self.assertEqual(build_block_schedule(9, 3, independent_first_frame=False), [3, 3, 3])
