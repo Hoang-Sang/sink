@@ -1,0 +1,48 @@
+# Self-Forcing DMD (12-frame rolling window, sink=0) + Entity Sink / Looped Readiness — 60s Interactive
+backbone: selfforcing
+mode: interactive
+arm: looped_readiness
+
+denoising_step_list:
+  - 1000
+  - 750
+  - 500
+  - 250
+warp_denoising_step: true
+num_frame_per_block: 3
+independent_first_frame: false
+
+model_name: Wan2.1-T2V-1.3B
+model_kwargs:
+  local_attn_size: 12
+  sink_size: 0
+  timestep_shift: 5.0
+
+entity_sink:
+  preset: looped_readiness
+  rope_mode: relativistic
+  b_ent: 1560
+  m_min: 150
+  m_max: 600
+  entity_inject_from_step: 2
+  entity_inject_clean_pass: false
+  enable_adaptive_switch: true
+  force_camera_cut_on_switch: true
+  switch_bridge_frames: 3
+  looped_switch_blocks: 2
+
+# Inference
+data_path: prompts/interactive_benchmark.jsonl
+output_folder: outputs/selfforcing_dmd/interactive_60s
+num_output_frames: 240
+switch_frame_indices: [40, 80, 120, 160, 200]
+context_noise: 0
+recache_after_switch: false
+stabilize_background: false
+seed: 6979
+num_samples: 1
+vae_chunk_size: 120
+
+# Checkpoint (gdhe17/Self-Forcing DMD)
+generator_ckpt: checkpoints/self_forcing_dmd.pt
+use_ema: true

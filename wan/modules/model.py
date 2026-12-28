@@ -3,9 +3,23 @@ import math
 
 import torch
 import torch.nn as nn
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.models.modeling_utils import ModelMixin
-from einops import repeat
+try:
+    from diffusers.configuration_utils import ConfigMixin, register_to_config
+    from diffusers.models.modeling_utils import ModelMixin
+except ImportError:
+    class ModelMixin(nn.Module):
+        pass
+
+    class ConfigMixin:
+        pass
+
+    def register_to_config(fn):
+        return fn
+
+try:
+    from einops import repeat
+except ImportError:
+    repeat = None
 
 from .attention import flash_attention
 

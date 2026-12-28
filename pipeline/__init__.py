@@ -1,15 +1,15 @@
-from .causal_inference import CausalInferencePipeline
-from .interactive_causal_inference import InteractiveCausalInferencePipeline
-from .switch_causal_inference import SwitchCausalInferencePipeline
-from .streaming_training import StreamingTrainingPipeline
-from .streaming_switch_training import StreamingSwitchTrainingPipeline
-from .self_forcing_training import SelfForcingTrainingPipeline
+"""Unified causal and interactive inference pipelines for Self-Forcing and LongLive."""
+
+from .causal_inference import (
+    CausalInferencePipeline,
+    build_block_schedule,
+    flush_local_kv_cache,
+)
+from .interactive_inference import InteractiveCausalInferencePipeline
 
 __all__ = [
     "CausalInferencePipeline",
-    "SwitchCausalInferencePipeline",
     "InteractiveCausalInferencePipeline",
-    "StreamingTrainingPipeline",
-    "StreamingSwitchTrainingPipeline",
-    "SelfForcingTrainingPipeline",
+    "build_block_schedule",
+    "flush_local_kv_cache",
 ]

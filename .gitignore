@@ -1,21 +1,25 @@
-# Weights, checkpoints & prompts (downloaded from HuggingFace / mounted from Drive)
+# Checkpoints & weights
+checkpoints/
 ckpt/
 wan_models/
-benchmark_prompts/
 *.pt
 *.pth
 *.safetensors
 *.bin
 
+# Never commit notebooks into this repository (keep notebooks outside the repo)
+*.ipynb
+
 # Generated outputs & evaluation artifacts
-videos/
 output/
+outputs/
 outputs*/
+videos/
 vbench_eval_results/
 *.mp4
 *.zip
 
-# Python / Jupyter caches
+# Python / IDE / OS caches
 __pycache__/
 *.pyc
 *.pyo

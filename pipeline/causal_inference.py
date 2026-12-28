@@ -1,218 +1,283 @@
-# Adopted from https://github.com/guandeh17/Self-Forcing
+# Adopted from https://github.com/guandeh17/Self-Forcing & https://github.com/YoungRaeKimm/MemRoPE
+# Unified base causal inference pipeline for Self-Forcing and LongLive checkpoints.
 # SPDX-License-Identifier: Apache-2.0
-from typing import List, Optional
-import torch
-import os
 
+from __future__ import annotations
+
+from typing import List, Optional
+
+import torch
+import torch.distributed as dist
+
+from utils.checkpoint import unwrap_wan_model
+from utils.memory import get_cuda_free_memory_gb, gpu, move_model_to_device_with_memory_preservation
 from utils.wan_wrapper import WanDiffusionWrapper, WanTextEncoder, WanVAEWrapper
 
-from utils.memory import gpu, get_cuda_free_memory_gb, DynamicSwapInstaller, move_model_to_device_with_memory_preservation, log_gpu_memory
-from utils.debug_option import DEBUG
-import torch.distributed as dist
-import math
+
+def build_block_schedule(
+    num_frames: int,
+    num_frame_per_block: int,
+    independent_first_frame: bool = False,
+) -> List[int]:
+    """Compute block frame schedule matching both Self-Forcing and LongLive."""
+    if num_frames <= 0:
+        raise ValueError(f"num_frames must be > 0, got {num_frames}")
+    if num_frame_per_block <= 0:
+        raise ValueError(f"num_frame_per_block must be > 0, got {num_frame_per_block}")
+    if independent_first_frame:
+        rem = num_frames - 1
+        if rem < 0 or rem % num_frame_per_block != 0:
+            raise ValueError(
+                f"With independent_first_frame=True, num_frames - 1 ({rem}) must be divisible by "
+                f"num_frame_per_block ({num_frame_per_block})."
+            )
+        return [1] + [num_frame_per_block] * (rem // num_frame_per_block)
+    if num_frames % num_frame_per_block != 0:
+        raise ValueError(
+            f"num_frames ({num_frames}) must be divisible by num_frame_per_block ({num_frame_per_block})."
+        )
+    return [num_frame_per_block] * (num_frames // num_frame_per_block)
+
+
+def flush_local_kv_cache(kv_cache_list: List[dict], keep_tokens: int, bridge_tokens: int = 0) -> None:
+    """Flush stale rolling `K_local` tokens beyond `keep_tokens` on a camera-cut prompt switch."""
+    keep = max(0, int(keep_tokens))
+    bridge = max(0, int(bridge_tokens))
+    for blk_cache in kv_cache_list:
+        cur_loc = int(blk_cache["local_end_index"].item())
+        cap = int(blk_cache["k"].shape[1])
+        keep_eff = min(cur_loc, keep)
+        avail_local = max(0, cur_loc - keep_eff)
+        take_bridge = min(bridge, avail_local, max(0, cap - keep_eff))
+        if take_bridge > 0:
+            src_start = cur_loc - take_bridge
+            if src_start != keep_eff:
+                blk_cache["k"][:, keep_eff : keep_eff + take_bridge] = (
+                    blk_cache["k"][:, src_start:cur_loc].clone()
+                )
+                blk_cache["v"][:, keep_eff : keep_eff + take_bridge] = (
+                    blk_cache["v"][:, src_start:cur_loc].clone()
+                )
+        new_loc = keep_eff + take_bridge
+        blk_cache["local_end_index"].fill_(new_loc)
+        if new_loc < cap:
+            blk_cache["k"][:, new_loc:].zero_()
+            blk_cache["v"][:, new_loc:].zero_()
+
 
 class CausalInferencePipeline(torch.nn.Module):
+    """Unified single-prompt streaming pipeline supporting both Self-Forcing and LongLive."""
+
     def __init__(
-            self,
-            args,
-            device,
-            generator=None,
-            text_encoder=None,
-            vae=None
+        self,
+        args,
+        device: torch.device,
+        generator: Optional[WanDiffusionWrapper] = None,
+        text_encoder: Optional[WanTextEncoder] = None,
+        vae: Optional[WanVAEWrapper] = None,
+        low_ram_cpu_t5: bool = False,
+        model_dtype: torch.dtype = torch.bfloat16,
     ):
         super().__init__()
-        # Step 1: Initialize all models
-        if DEBUG:
-            print(f"args.model_kwargs: {args.model_kwargs}")
-        self.generator = WanDiffusionWrapper(
-            **getattr(args, "model_kwargs", {}), is_causal=True) if generator is None else generator
-        self.text_encoder = WanTextEncoder() if text_encoder is None else text_encoder
-        self.vae = WanVAEWrapper() if vae is None else vae
+        model_name = getattr(args, "model_name", "Wan2.1-T2V-1.3B")
+        model_kwargs = dict(getattr(args, "model_kwargs", {}) or {})
+        self.generator = (
+            WanDiffusionWrapper(model_name=model_name, is_causal=True, **model_kwargs)
+            if generator is None
+            else generator
+        )
+        self.text_encoder = (
+            WanTextEncoder(model_name=model_name, low_ram_cpu=low_ram_cpu_t5, out_device=device, out_dtype=model_dtype)
+            if text_encoder is None
+            else text_encoder
+        )
+        self.vae = WanVAEWrapper(model_name=model_name) if vae is None else vae
 
-        # Step 2: Initialize all causal hyperparmeters
         self.scheduler = self.generator.get_scheduler()
-        self.denoising_step_list = torch.tensor(
-            args.denoising_step_list, dtype=torch.long)
-        if args.warp_denoising_step:
+        self.denoising_step_list = torch.tensor(args.denoising_step_list, dtype=torch.long)
+        if getattr(args, "warp_denoising_step", True):
             timesteps = torch.cat((self.scheduler.timesteps.cpu(), torch.tensor([0], dtype=torch.float32)))
             self.denoising_step_list = timesteps[1000 - self.denoising_step_list]
 
-        # hard code for Wan2.1-T2V-1.3B
-        self.num_transformer_blocks = 30
-        self.frame_seq_length = 1560
+        core = unwrap_wan_model(self.generator.model)
+        self.num_transformer_blocks = len(core.blocks)
+        self.num_heads = int(getattr(core, "num_heads", 12))
+        self.head_dim = int(getattr(core, "dim", 1536)) // self.num_heads
+        self.text_len = int(getattr(core, "text_len", 512))
+        self.frame_seq_length = int(getattr(args, "frame_seq_length", 1560))
 
         self.kv_cache1 = None
+        self.crossattn_cache = None
         self.args = args
-        self.num_frame_per_block = getattr(args, "num_frame_per_block", 1)
-        self.local_attn_size = args.model_kwargs.local_attn_size
-        self.rope_enhance = getattr(args, "rope_enhance", False)
-        self.use_prompt_cache = getattr(args, "use_prompt_cache", False)
-
-        # Normalize to list if sequence-like (e.g., OmegaConf ListConfig)
+        self.backbone = str(getattr(args, "backbone", "longlive" if getattr(args, "adapter", None) else "selfforcing"))
+        self.num_frame_per_block = int(getattr(args, "num_frame_per_block", 3))
+        self.independent_first_frame = bool(getattr(args, "independent_first_frame", False))
+        self.local_attn_size = int(getattr(args.model_kwargs, "local_attn_size", 12))
+        self.global_sink = bool(getattr(args, "global_sink", True))
+        self.recache_after_switch = bool(
+            getattr(args, "recache_after_switch", self.backbone.lower() == "longlive")
+        )
 
         if not dist.is_initialized() or dist.get_rank() == 0:
-            print(f"KV inference with {self.num_frame_per_block} frames per block")
+            print(
+                f"[Pipeline] backbone={self.backbone} | block={self.num_frame_per_block}f | "
+                f"local_attn={self.local_attn_size}f | sink={getattr(args.model_kwargs, 'sink_size', 0)}f"
+            )
 
-        if self.num_frame_per_block > 1:
-            self.generator.model.num_frame_per_block = self.num_frame_per_block
+        core.num_frame_per_block = self.num_frame_per_block
+        core.independent_first_frame = self.independent_first_frame
+
+    def _initialize_kv_cache(
+        self,
+        batch_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        kv_cache_size_override: Optional[int] = None,
+    ) -> None:
+        if kv_cache_size_override is not None:
+            kv_cache_size = kv_cache_size_override
+        elif self.local_attn_size != -1:
+            kv_cache_size = self.local_attn_size * self.frame_seq_length
+        else:
+            kv_cache_size = 21 * self.frame_seq_length
+
+        self.kv_cache1 = [
+            {
+                "k": torch.zeros([batch_size, kv_cache_size, self.num_heads, self.head_dim], dtype=dtype, device=device),
+                "v": torch.zeros([batch_size, kv_cache_size, self.num_heads, self.head_dim], dtype=dtype, device=device),
+                "global_end_index": torch.tensor([0], dtype=torch.long, device=device),
+                "local_end_index": torch.tensor([0], dtype=torch.long, device=device),
+            }
+            for _ in range(self.num_transformer_blocks)
+        ]
+
+    def _initialize_crossattn_cache(self, batch_size: int, dtype: torch.dtype, device: torch.device) -> None:
+        self.crossattn_cache = [
+            {
+                "k": torch.zeros([batch_size, self.text_len, self.num_heads, self.head_dim], dtype=dtype, device=device),
+                "v": torch.zeros([batch_size, self.text_len, self.num_heads, self.head_dim], dtype=dtype, device=device),
+                "is_init": False,
+            }
+            for _ in range(self.num_transformer_blocks)
+        ]
+
+    def _set_all_modules_max_attention_size(self, local_attn_size_value: int) -> None:
+        target_size = 21 * self.frame_seq_length if local_attn_size_value == -1 else int(local_attn_size_value) * self.frame_seq_length
+        core = unwrap_wan_model(self.generator.model)
+        core.local_attn_size = local_attn_size_value
+        for module in core.modules():
+            if hasattr(module, "max_attention_size"):
+                setattr(module, "max_attention_size", target_size)
+
+    def _recache_after_switch(self, output: torch.Tensor, current_start_frame: int, new_conditional_dict: dict) -> None:
+        """Refresh K_local under the new prompt (protecting K_sink when global_sink=True), matching LongLive."""
+        if not self.global_sink:
+            for cache in self.kv_cache1:
+                cache["k"].zero_()
+                cache["v"].zero_()
+        for blk in self.crossattn_cache:
+            blk["k"].zero_()
+            blk["v"].zero_()
+            blk["is_init"] = False
+
+        if current_start_frame == 0:
+            return
+
+        num_recache_frames = (
+            current_start_frame if self.local_attn_size == -1 else min(self.local_attn_size, current_start_frame)
+        )
+        recache_start_frame = current_start_frame - num_recache_frames
+        frames_to_recache = output[:, recache_start_frame:current_start_frame]
+        target_device = next(self.generator.parameters()).device
+        if frames_to_recache.device != target_device:
+            frames_to_recache = frames_to_recache.to(target_device)
+
+        batch_size = frames_to_recache.shape[0]
+        context_noise = int(getattr(self.args, "context_noise", 0))
+        context_timestep = torch.ones([batch_size, num_recache_frames], device=target_device, dtype=torch.int64) * context_noise
+
+        with torch.no_grad():
+            self.generator(
+                noisy_image_or_video=frames_to_recache,
+                conditional_dict=new_conditional_dict,
+                timestep=context_timestep,
+                kv_cache=self.kv_cache1,
+                crossattn_cache=self.crossattn_cache,
+                current_start=recache_start_frame * self.frame_seq_length,
+                sink_recache_after_switch=not self.global_sink,
+            )
+
+        for blk in self.crossattn_cache:
+            blk["k"].zero_()
+            blk["v"].zero_()
+            blk["is_init"] = False
 
     def inference(
         self,
         noise: torch.Tensor,
         text_prompts: List[str],
         return_latents: bool = False,
-        profile: bool = False,
         low_memory: bool = False,
-    ) -> torch.Tensor:
-        """
-        Perform inference on the given noise and text prompts.
-        Inputs:
-            noise (torch.Tensor): The input noise tensor of shape
-                (batch_size, num_output_frames, num_channels, height, width).
-            text_prompts (List[str]): The list of text prompts.
-            return_latents (bool): Whether to return the latents.
-        Outputs:
-            video (torch.Tensor): The generated video tensor of shape
-                (batch_size, num_output_frames, num_channels, height, width).
-                It is normalized to be in the range [0, 1].
-        """
+        generator: Optional[torch.Generator] = None,
+    ):
+        """Single-prompt streaming generation (5s / 30s / 60s+ VBench evaluation)."""
         batch_size, num_output_frames, num_channels, height, width = noise.shape
-        assert num_output_frames % self.num_frame_per_block == 0
-        num_blocks = num_output_frames // self.num_frame_per_block
-
-        conditional_dict = self.text_encoder(
-            text_prompts=text_prompts
+        all_num_frames = build_block_schedule(
+            num_frames=num_output_frames,
+            num_frame_per_block=self.num_frame_per_block,
+            independent_first_frame=self.independent_first_frame,
         )
 
-        if low_memory:
-            gpu_memory_preservation = get_cuda_free_memory_gb(gpu) + 5
-            move_model_to_device_with_memory_preservation(self.text_encoder, target_device=gpu, preserved_memory_gb=gpu_memory_preservation)
-
-        # Decide the device for output based on low_memory (CPU for low-memory mode; otherwise GPU)
-        output_device = torch.device('cpu') if low_memory else noise.device
-        output = torch.zeros(
-            [batch_size, num_output_frames, num_channels, height, width],
-            device=output_device,
-            dtype=noise.dtype
-        )
-
-        # Set up profiling if requested
-        if profile:
-            init_start = torch.cuda.Event(enable_timing=True)
-            init_end = torch.cuda.Event(enable_timing=True)
-            diffusion_start = torch.cuda.Event(enable_timing=True)
-            diffusion_end = torch.cuda.Event(enable_timing=True)
-            vae_start = torch.cuda.Event(enable_timing=True)
-            vae_end = torch.cuda.Event(enable_timing=True)
-            block_times = []
-            block_start = torch.cuda.Event(enable_timing=True)
-            block_end = torch.cuda.Event(enable_timing=True)
-            init_start.record()
-
-        # Step 1: Initialize KV cache to all zeros
-        local_attn_cfg = getattr(self.args.model_kwargs, "local_attn_size", -1)
-        kv_policy = ""
-        if local_attn_cfg != -1:
-            # local attention
-            kv_cache_size = local_attn_cfg * self.frame_seq_length
-            kv_policy = f"int->local, size={local_attn_cfg}"
-        else:
-            # global attention
-            kv_cache_size = num_output_frames * self.frame_seq_length
-            kv_policy = "global (-1)"
-        print(f"kv_cache_size: {kv_cache_size} (policy: {kv_policy}, frame_seq_length: {self.frame_seq_length}, num_output_frames: {num_output_frames})")
-
-        self._initialize_kv_cache(
-            batch_size=batch_size,
-            dtype=noise.dtype,
-            device=noise.device,
-            kv_cache_size_override=kv_cache_size
-        )
-        self._initialize_crossattn_cache(
-            batch_size=batch_size,
-            dtype=noise.dtype,
-            device=noise.device
-        )
-        if self.use_prompt_cache:
-            self._initialize_prompt_cache(
-                batch_size=batch_size,
-                dtype=noise.dtype,
-                device=noise.device
+        conditional_dict = self.text_encoder(text_prompts=text_prompts)
+        if low_memory and not getattr(self.text_encoder, "_keep_on_cpu", False):
+            move_model_to_device_with_memory_preservation(
+                self.text_encoder, target_device=torch.device("cpu"), preserved_memory_gb=6
             )
-            # prompt cache注入第一个switch frame
-            for block_index in range(self.num_transformer_blocks):
-                self.prompt_cache[block_index]["switch_frame"].fill_(20)
-        else:
-            self.prompt_cache = None
 
-        print(f"[inference] rope_enhance set on model: {self.rope_enhance}")
-        print(f"[inference] prompt_cache set on model: {self.use_prompt_cache}")
+        output_device = torch.device("cpu") if low_memory else noise.device
+        output = torch.zeros([batch_size, num_output_frames, num_channels, height, width], device=output_device, dtype=noise.dtype)
 
-        current_start_frame = 0
-        self.generator.model.local_attn_size = self.local_attn_size
-        print(f"[inference] local_attn_size set on model: {self.generator.model.local_attn_size}")
+        kv_cache_size = (
+            self.local_attn_size * self.frame_seq_length
+            if self.local_attn_size != -1
+            else num_output_frames * self.frame_seq_length
+        )
+        self._initialize_kv_cache(batch_size=batch_size, dtype=noise.dtype, device=noise.device, kv_cache_size_override=kv_cache_size)
+        self._initialize_crossattn_cache(batch_size=batch_size, dtype=noise.dtype, device=noise.device)
         self._set_all_modules_max_attention_size(self.local_attn_size)
 
-        if profile:
-            init_end.record()
-            torch.cuda.synchronize()
-            diffusion_start.record()
+        context_noise = int(getattr(self.args, "context_noise", 0))
+        current_start_frame = 0
 
-        # Step 2: Temporal denoising loop
-        all_num_frames = [self.num_frame_per_block] * num_blocks
-        for n, current_num_frames in enumerate(all_num_frames):
-            if profile:
-                block_start.record()
-
-            noisy_input = noise[
-                :, current_start_frame:current_start_frame + current_num_frames]
-
-            # Step 2.1: Spatial denoising loop
-            for index, current_timestep in enumerate(self.denoising_step_list):
-                # print(f"current_timestep: {current_timestep}")
-
-                # set current timestep
-                timestep = torch.ones(
-                    [batch_size, current_num_frames],
-                    device=noise.device,
-                    dtype=torch.int64) * current_timestep
-
-                if index < len(self.denoising_step_list) - 1:  # 前面n段的推理
-                    _, denoised_pred = self.generator(  # 这里的推理都是预测x0
-                        noisy_image_or_video=noisy_input,
-                        conditional_dict=conditional_dict,
-                        timestep=timestep,
-                        kv_cache=self.kv_cache1,
-                        crossattn_cache=self.crossattn_cache,
-                        current_start=current_start_frame * self.frame_seq_length,
-                        rope_enhance=self.rope_enhance,
-                        prompt_cache=self.prompt_cache,
-                        new_prompt_chunk_flag=n%6==0
-                    )
-                    next_timestep = self.denoising_step_list[index + 1]
+        for cur_num_frames in all_num_frames:
+            noisy_input = noise[:, current_start_frame : current_start_frame + cur_num_frames]
+            for step_idx, current_timestep in enumerate(self.denoising_step_list):
+                timestep = torch.ones([batch_size, cur_num_frames], device=noise.device, dtype=torch.int64) * current_timestep
+                _, denoised_pred = self.generator(
+                    noisy_image_or_video=noisy_input,
+                    conditional_dict=conditional_dict,
+                    timestep=timestep,
+                    kv_cache=self.kv_cache1,
+                    crossattn_cache=self.crossattn_cache,
+                    current_start=current_start_frame * self.frame_seq_length,
+                )
+                if step_idx < len(self.denoising_step_list) - 1:
+                    next_t = self.denoising_step_list[step_idx + 1]
+                    pred_flat = denoised_pred.flatten(0, 1)
+                    if generator is not None:
+                        step_noise = torch.randn(pred_flat.shape, generator=generator, device="cpu", dtype=pred_flat.dtype).to(
+                            pred_flat.device
+                        )
+                    else:
+                        step_noise = torch.randn_like(pred_flat)
                     noisy_input = self.scheduler.add_noise(
-                        denoised_pred.flatten(0, 1),
-                        torch.randn_like(denoised_pred.flatten(0, 1)),
-                        next_timestep * torch.ones(
-                            [batch_size * current_num_frames], device=noise.device, dtype=torch.long)
+                        pred_flat,
+                        step_noise,
+                        next_t * torch.ones([batch_size * cur_num_frames], device=noise.device, dtype=torch.long),
                     ).unflatten(0, denoised_pred.shape[:2])
-                else:  # 最后一段的推理
-                    # for getting real output
-                    _, denoised_pred = self.generator(
-                        noisy_image_or_video=noisy_input,
-                        conditional_dict=conditional_dict,
-                        timestep=timestep,
-                        kv_cache=self.kv_cache1,
-                        crossattn_cache=self.crossattn_cache,
-                        current_start=current_start_frame * self.frame_seq_length,
-                        rope_enhance=self.rope_enhance,
-                        prompt_cache=self.prompt_cache,
-                        new_prompt_chunk_flag=n%6==0
-                    )
-            # Step 2.2: record the model's output
-            output[:, current_start_frame:current_start_frame + current_num_frames] = denoised_pred.to(output.device)
-            # Step 2.3: rerun with timestep zero to update KV cache using clean context
-            context_timestep = torch.ones_like(timestep) * self.args.context_noise
+
+            output[:, current_start_frame : current_start_frame + cur_num_frames] = denoised_pred.to(output.device)
+            context_timestep = torch.ones([batch_size, cur_num_frames], device=noise.device, dtype=torch.int64) * context_noise
             self.generator(
                 noisy_image_or_video=denoised_pred,
                 conditional_dict=conditional_dict,
@@ -220,140 +285,12 @@ class CausalInferencePipeline(torch.nn.Module):
                 kv_cache=self.kv_cache1,
                 crossattn_cache=self.crossattn_cache,
                 current_start=current_start_frame * self.frame_seq_length,
-                rope_enhance=self.rope_enhance,
-                prompt_cache=self.prompt_cache,
-                new_prompt_chunk_flag=n%6==0
             )
+            current_start_frame += cur_num_frames
 
-            if profile:
-                block_end.record()
-                torch.cuda.synchronize()
-                block_time = block_start.elapsed_time(block_end)
-                block_times.append(block_time)
-
-            # Step 3.4: update the start and end frame indices
-            current_start_frame += current_num_frames
-
-        if profile:
-            # End diffusion timing and synchronize CUDA
-            diffusion_end.record()
-            torch.cuda.synchronize()
-            diffusion_time = diffusion_start.elapsed_time(diffusion_end)
-            init_time = init_start.elapsed_time(init_end)
-            vae_start.record()
-
-        # Step 3: Decode the output
-        video = self.vae.decode_to_pixel(output.to(noise.device), use_cache=False)
+        vae_chunk = int(getattr(self.args, "vae_chunk_size", 120))
+        video = self.vae.decode_to_pixel(output.to(noise.device), use_cache=False, chunk_size=vae_chunk)
         video = (video * 0.5 + 0.5).clamp(0, 1)
-        if profile:
-            # End VAE timing and synchronize CUDA
-            vae_end.record()
-            torch.cuda.synchronize()
-            vae_time = vae_start.elapsed_time(vae_end)
-            total_time = init_time + diffusion_time + vae_time
-
-            print("Profiling results:")
-            print(f"  - Initialization/caching time: {init_time:.2f} ms ({100 * init_time / total_time:.2f}%)")
-            print(f"  - Diffusion generation time: {diffusion_time:.2f} ms ({100 * diffusion_time / total_time:.2f}%)")
-            for i, block_time in enumerate(block_times):
-                print(f"    - Block {i} generation time: {block_time:.2f} ms ({100 * block_time / diffusion_time:.2f}% of diffusion)")
-            print(f"  - VAE decoding time: {vae_time:.2f} ms ({100 * vae_time / total_time:.2f}%)")
-            print(f"  - Total time: {total_time:.2f} ms")
-
         if return_latents:
-            return video, output.to(noise.device)
-        else:
-            return video
-
-    def _initialize_kv_cache(self, batch_size, dtype, device, kv_cache_size_override: int | None = None):
-        """
-        Initialize a Per-GPU KV cache for the Wan model.
-        """
-        kv_cache1 = []
-        # Determine cache size
-        if kv_cache_size_override is not None:
-            kv_cache_size = kv_cache_size_override
-        else:
-            if self.local_attn_size != -1:
-                # Local attention: cache only needs to store the window
-                kv_cache_size = self.local_attn_size * self.frame_seq_length
-            else:
-                # Global attention: default cache for 21 frames (backward compatibility)
-                kv_cache_size = 32760
-
-        for _ in range(self.num_transformer_blocks):
-            kv_cache1.append({
-                "k": torch.zeros([batch_size, kv_cache_size, 12, 128], dtype=dtype, device=device),
-                "v": torch.zeros([batch_size, kv_cache_size, 12, 128], dtype=dtype, device=device),
-                "global_end_index": torch.tensor([0], dtype=torch.long, device=device),
-                "local_end_index": torch.tensor([0], dtype=torch.long, device=device)
-            })
-
-        self.kv_cache1 = kv_cache1  # always store the clean cache
-
-    def _initialize_crossattn_cache(self, batch_size, dtype, device):
-        """
-        Initialize a Per-GPU cross-attention cache for the Wan model.
-        """
-        crossattn_cache = []
-
-        for _ in range(self.num_transformer_blocks):
-            crossattn_cache.append({
-                "k": torch.zeros([batch_size, 512, 12, 128], dtype=dtype, device=device),
-                "v": torch.zeros([batch_size, 512, 12, 128], dtype=dtype, device=device),
-                "is_init": False
-            })
-        self.crossattn_cache = crossattn_cache
-    
-    def _initialize_prompt_cache(self, batch_size, dtype, device):
-        """
-        Initialize a Per-GPU prompt cache for the Wan model.
-        """
-        prompt_cache = []
-        for _ in range(self.num_transformer_blocks):
-            prompt_cache.append({
-                "k": torch.zeros([batch_size, 3 * self.frame_seq_length, 12, 128], dtype=dtype, device=device),
-                "v": torch.zeros([batch_size, 3 * self.frame_seq_length, 12, 128], dtype=dtype, device=device),
-                "rope_start_frame": torch.tensor([0], dtype=torch.long, device=device),
-                "switch_frame": torch.tensor([1e8], dtype=torch.long, device=device),
-                "prompt_idx": torch.tensor([0], dtype=torch.long, device=device),
-                "k_prior": torch.zeros([batch_size, 3 * self.frame_seq_length, 12, 128], dtype=dtype, device=device),
-                "v_prior": torch.zeros([batch_size, 3 * self.frame_seq_length, 12, 128], dtype=dtype, device=device),
-            })
-        self.prompt_cache = prompt_cache  # always store the clean cache
-
-    def _set_all_modules_max_attention_size(self, local_attn_size_value: int):
-        """
-        Set max_attention_size on all submodules that define it.
-        If local_attn_size_value == -1, use the model's global default (32760 for Wan, 28160 for 5B).
-        Otherwise, set to local_attn_size_value * frame_seq_length.
-        """
-        if local_attn_size_value == -1:
-            target_size = 32760
-            policy = "global"
-        else:
-            target_size = int(local_attn_size_value) * self.frame_seq_length
-            policy = "local"
-
-        updated_modules = []
-        # Update root model if applicable
-        if hasattr(self.generator.model, "max_attention_size"):
-            try:
-                prev = getattr(self.generator.model, "max_attention_size")
-            except Exception:
-                prev = None
-            setattr(self.generator.model, "max_attention_size", target_size)
-            updated_modules.append("<root_model>")
-
-        # Update all child modules
-        for name, module in self.generator.model.named_modules():
-            if hasattr(module, "max_attention_size"):
-                try:
-                    prev = getattr(module, "max_attention_size")
-                except Exception:
-                    prev = None
-                try:
-                    setattr(module, "max_attention_size", target_size)
-                    updated_modules.append(name if name else module.__class__.__name__)
-                except Exception:
-                    pass
+            return video, output
+        return video

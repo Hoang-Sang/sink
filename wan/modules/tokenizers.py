@@ -2,15 +2,23 @@
 import html
 import string
 
-import ftfy
-import regex as re
+try:
+    import ftfy
+except ImportError:
+    ftfy = None
+
+try:
+    import regex as re
+except ImportError:
+    import re
 from transformers import AutoTokenizer
 
 __all__ = ['HuggingfaceTokenizer']
 
 
 def basic_clean(text):
-    text = ftfy.fix_text(text)
+    if ftfy is not None:
+        text = ftfy.fix_text(text)
     text = html.unescape(html.unescape(text))
     return text.strip()
 

@@ -142,3 +142,23 @@ class EntitySinkConfig:
         )
         defaults.update(overrides)
         return cls.spatial_default(**defaults)
+
+    @classmethod
+    def from_dict(cls, cfg_dict: dict | None = None, preset: str | None = None, **overrides) -> "EntitySinkConfig":
+        """Construct an EntitySinkConfig from a YAML mapping and optional preset name."""
+        merged = dict(cfg_dict or {})
+        merged.pop("preset", None)
+        if "probe_layers" in merged and isinstance(merged["probe_layers"], list):
+            merged["probe_layers"] = tuple(int(x) for x in merged["probe_layers"])
+        if "boilerplate_nouns" in merged and isinstance(merged["boilerplate_nouns"], list):
+            merged["boilerplate_nouns"] = tuple(str(x) for x in merged["boilerplate_nouns"])
+        merged.update(overrides)
+        preset_name = preset or (cfg_dict or {}).get("preset")
+        if preset_name == "looped_readiness":
+            obj = cls.looped_readiness_default(**merged)
+        elif preset_name == "spatial":
+            obj = cls.spatial_default(**merged)
+        else:
+            obj = cls(**merged)
+        obj.validate()
+        return obj
