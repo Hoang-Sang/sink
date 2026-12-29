@@ -488,7 +488,7 @@ class EntityBank:
         self._cached_ent_log_bias = None
 
         spans = extract_noun_chunks(cleaned, self.cfg.boilerplate_nouns)
-        if self.cfg.filter_static_backdrop_entities and spans:
+        if self.cfg.filter_static_backdrop_entities and self.cfg.backdrop_surface_nouns and spans:
             backdrop_set = {w.lower() for w in self.cfg.backdrop_surface_nouns}
             non_backdrop = [sp for sp in spans if sp.head.lower() not in backdrop_set]
             if non_backdrop:
@@ -1263,11 +1263,19 @@ class EntityBank:
             cand.best_spatial_idx = cand.pending_spatial_idx
             cand.best_global_frame = cand.pending_global_frame
             if self.cfg.use_looped_readiness and block_idx == mid_feat_blk and self._sink_mid_v is not None:
+                v_cand_m = F.normalize(v_slice[0].detach().float(), dim=-1).mean(dim=1)
+                v_cand_m = F.normalize(v_cand_m, dim=-1).cpu()
                 if cand.pending_global_frame == 0:
-                    cand.sink_novelty = 0.5
+                    # Measure temporal V change against the last frame in block 0 so static Frame-0 walls get true low novelty
+                    if v.shape[1] >= 2 * fs:
+                        v_end = F.normalize(v[0, -fs:].detach().float(), dim=-1).mean(dim=1)
+                        v_end = F.normalize(v_end, dim=-1).cpu()
+                        v_ref_m = v_end[cand.pending_spatial_idx.long().clamp(0, fs - 1)]
+                        cos_s = (v_cand_m * v_ref_m).sum(dim=-1).clamp(-1.0, 1.0)
+                        cand.sink_novelty = float((1.0 - cos_s).clamp(0.0, 1.0).mean().item())
+                    else:
+                        cand.sink_novelty = 0.5
                 else:
-                    v_cand_m = F.normalize(v_slice[0].detach().float(), dim=-1).mean(dim=1)
-                    v_cand_m = F.normalize(v_cand_m, dim=-1).cpu()
                     v_sink_m = self._sink_mid_v[cand.pending_spatial_idx.long().clamp(0, fs - 1)]
                     cos_s = (v_cand_m * v_sink_m).sum(dim=-1).clamp(-1.0, 1.0)
                     cand.sink_novelty = float((1.0 - cos_s).clamp(0.0, 1.0).mean().item())
@@ -1340,11 +1348,11 @@ class EntityBank:
                 continue
             if cand.best_spatial_idx is None or len(cand.best_k) == 0 or cand.best_global_frame < 0:
                 continue
+            nov_thr = float(self.cfg.static_sink_novelty_thresh)
             if (
                 self.cfg.filter_static_backdrop_entities
-                and cand.sink_novelty < 0.12
-                and cand.fg_focus < 0.70
-                and (bool(self.active_ids) or any(c is not cand and c.sink_novelty >= 0.12 for c in self.candidates))
+                and cand.sink_novelty < nov_thr
+                and (bool(self.active_ids) or any(c is not cand and c.sink_novelty >= nov_thr for c in self.candidates))
             ):
                 continue
             if cand.best_global_frame < local_window_start_frame:
@@ -1443,11 +1451,11 @@ class EntityBank:
                 continue  # Already promoted intra-segment
             if cand.best_spatial_idx is None or len(cand.best_k) == 0:
                 continue
+            nov_thr = float(self.cfg.static_sink_novelty_thresh)
             if (
                 self.cfg.filter_static_backdrop_entities
-                and cand.sink_novelty < 0.12
-                and cand.fg_focus < 0.70
-                and (bool(self.active_ids) or any(c is not cand and c.sink_novelty >= 0.12 for c in self.candidates))
+                and cand.sink_novelty < nov_thr
+                and (bool(self.active_ids) or any(c is not cand and c.sink_novelty >= nov_thr for c in self.candidates))
             ):
                 continue
             if prev_seg == 0 and self.cfg.use_p1_sink_masking:

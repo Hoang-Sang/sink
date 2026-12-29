@@ -160,6 +160,9 @@ _COMMON_VERBS_AND_PARTICIPLES = {
     "sends", "forms", "grows", "clanks", "dwarfs", "stacks", "peeks", "licks",
     "towers", "completes", "trembles", "drifts", "engages", "pretends",
     "gathers", "applauds", "roars", "grins",
+    "plants", "waters", "flickers", "swings", "says", "settles", "switches",
+    "burns", "melts", "dries", "evaporates", "wobbles", "spins", "streaks",
+    "blooms", "sprouts", "dims", "rests", "slows", "circles", "explodes",
     "stand", "swim", "walk", "sit", "run", "fly", "glide", "practice", "work",
     "perform", "laugh", "watch", "look", "drill", "collect", "admire", "share",
     "trapped", "dressed", "huddled", "perched", "shaped", "known", "filled",
@@ -184,7 +187,7 @@ _NON_CONTRASTING_MODS = _DETERMINERS | {
 def _is_verb_or_adverb_stop(word_low: str, has_collected_noun: bool, next_word_low: Optional[str] = None) -> bool:
     if word_low in _COMMON_VERBS_AND_PARTICIPLES:
         return True
-    if word_low.endswith("ly") and len(word_low) > 4 and word_low not in _ADJECTIVE_LY_WHITELIST:
+    if has_collected_noun and word_low.endswith("ly") and len(word_low) > 4 and word_low not in _ADJECTIVE_LY_WHITELIST:
         return True
     # Present participle after a noun head ("player practicing", "mouse building a castle", "diver exploring")
     if has_collected_noun and "-" not in word_low and word_low.endswith("ing") and len(word_low) > 4:
@@ -341,7 +344,13 @@ def extract_noun_chunks(
                 if nxt_l in stopwords:
                     break
                 nxt_after = tok_matches[j + 1].group(0).lower() if (j + 1) < len(tok_matches) else None
-                if _is_verb_or_adverb_stop(nxt_l, has_collected_noun=(len(kept) >= 1), next_word_low=nxt_after):
+                has_real_noun = any(
+                    (m.group(0).lower() not in _BARE_ADJ_NOT_NOUN)
+                    and (not (m.group(0).lower().endswith("ly") and len(m.group(0)) > 4 and m.group(0).lower() not in _ADJECTIVE_LY_WHITELIST))
+                    and (not (m.group(0).lower().endswith(("ing", "ed")) and len(m.group(0)) > 4))
+                    for m in kept
+                )
+                if _is_verb_or_adverb_stop(nxt_l, has_collected_noun=has_real_noun, next_word_low=nxt_after):
                     break
                 # Stop after possessive noun phrase if next token is a clause break or verb
                 if kept and kept[-1].group(0).endswith("'s"):
@@ -356,6 +365,9 @@ def extract_noun_chunks(
                 kept.pop()
 
             if kept:
+                # Trim leading adverb modifiers ("newly", "slowly") so phrase starts cleanly on adj/noun
+                while len(kept) > 1 and kept[0].group(0).lower().endswith("ly") and len(kept[0].group(0)) > 4 and kept[0].group(0).lower() not in _ADJECTIVE_LY_WHITELIST:
+                    kept.pop(0)
                 raw_head = kept[-1].group(0).lower()
                 if raw_head.endswith("ies") and len(raw_head) > 4:
                     head_low = raw_head[:-3] + "y"
@@ -379,6 +391,72 @@ def extract_noun_chunks(
                 i = j
                 continue
         i += 1
+
+    # Determiner-free fallback (e.g. "Candle burns and melts", "Yellow butter melts on hot toast",
+    # "Rain begins streaking the wide window", "Basketball through hoop"): extract leading content NP.
+    if not spans:
+        k = 0
+        while k < len(tok_matches):
+            t_raw = tok_matches[k].group(0)
+            t_low = t_raw.lower()
+            if t_raw in ".!?;:," or t_low in stopwords or _is_verb_or_adverb_stop(t_low, has_collected_noun=False):
+                k += 1
+                continue
+            if t_low.endswith("ly") and len(t_low) > 4 and t_low not in _ADJECTIVE_LY_WHITELIST:
+                k += 1
+                continue
+            kept_fb: List[re.Match] = [tok_matches[k]]
+            m_idx = k + 1
+            while m_idx < len(tok_matches) and len(kept_fb) < 3:
+                nr = tok_matches[m_idx].group(0)
+                nl = nr.lower()
+                if nr in ".!?;:," or nl in stopwords:
+                    break
+                na = tok_matches[m_idx + 1].group(0).lower() if (m_idx + 1) < len(tok_matches) else None
+                has_rn = any(
+                    (mm.group(0).lower() not in _BARE_ADJ_NOT_NOUN)
+                    and (not (mm.group(0).lower().endswith(("ing", "ed")) and len(mm.group(0)) > 4))
+                    for mm in kept_fb
+                )
+                if _is_verb_or_adverb_stop(nl, has_collected_noun=has_rn, next_word_low=na):
+                    break
+                kept_fb.append(tok_matches[m_idx])
+                m_idx += 1
+            while kept_fb and (kept_fb[-1].group(0).lower() in _COMMON_VERBS_AND_PARTICIPLES or kept_fb[-1].group(0).endswith("'s")):
+                kept_fb.pop()
+            if kept_fb:
+                rh = kept_fb[-1].group(0).lower()
+                hl = (rh[:-3] + "y") if (rh.endswith("ies") and len(rh) > 4) else ((rh[:-1]) if (rh.endswith("s") and not rh.endswith(("ss", "us", "is")) and len(rh) > 3) else rh)
+                if hl not in boilerplate and rh not in boilerplate and rh not in _BARE_ADJ_NOT_NOUN and len(hl) >= 2:
+                    spans.append(NounSpan(
+                        text=cleaned_text[kept_fb[0].start() : kept_fb[-1].end()].strip(" ,"),
+                        head=hl,
+                        start_char=kept_fb[0].start(),
+                        end_char=kept_fb[-1].end(),
+                        number="Plur" if (rh.endswith("s") and not rh.endswith(("ss", "us", "is")) and len(rh) > 3) else "Sing",
+                        gender_hint=infer_gender_hint(hl),
+                        role_priority=1.0,
+                    ))
+                    break
+            k = m_idx
+    # Ultimate safety fallback for pure scene/minimal prompts (e.g. "In a still frame, courtyard", "an orange"):
+    # allow the last non-stopword content word even if in boilerplate/color-noun list so 0-entity crashes never occur.
+    if not spans:
+        for tm in reversed(tok_matches):
+            tr = tm.group(0)
+            tl = tr.lower()
+            if tr in ".!?;:," or tl in stopwords or tl in _COMMON_VERBS_AND_PARTICIPLES or len(tl) < 2:
+                continue
+            spans.append(NounSpan(
+                text=tr,
+                head=tl,
+                start_char=tm.start(),
+                end_char=tm.end(),
+                number="Sing",
+                gender_hint=infer_gender_hint(tl),
+                role_priority=1.0,
+            ))
+            break
     return _deduplicate_spans(spans)
 
 

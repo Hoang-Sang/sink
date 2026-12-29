@@ -824,13 +824,16 @@ class TestUnifiedPipeline(unittest.TestCase):
         self.assertGreater(ny2 - ny1, 11)
         self.assertGreater(nx2 - nx1, 6)
 
-        # 2. Fix 3: Static backdrop filter drops "mural" when "street artist" exists, keeps "painting" when sole subject
+        # 2. Fix 3: Purely visual Sink-Novelty gate (ZERO hardcoded scenery word list!) drops static
+        #    Frame-0 backdrop ("mural" / "habitat dome") when moving foreground actor ("street artist") exists,
+        #    while keeping sole-subject prompts ("vibrant wall painting") and fixing determiner-free & -ing NPs!
         tok = _MockTokenizer()
         fs = 16
         cfg_f = EntitySinkConfig.smooth_perspective_default(
             c_max=6 * fs, frame_seqlen=fs, grid_h=4, grid_w=4, sink_frames=1, local_attn_size=6,
             rope_max_frames=16, b_ent=12, m_min=2, m_max=6, probe_layers=(0,),
         )
+        self.assertEqual(cfg_f.backdrop_surface_nouns, ())
         bank_f = EntityBank(cfg_f, num_blocks=30)
         self.assertEqual(bank_f.get_reanchor_probe_layers(), (12, 14, 16, 18))
 
@@ -839,16 +842,43 @@ class TestUnifiedPipeline(unittest.TestCase):
             l = int(ids.shape[1])
             return torch.randn(1, l, 16), l
 
-        p_story3 = "A street artist in a paint-splattered jumpsuit is spray-painting a large, colorful mural on a brick wall."
-        e3, l3 = _emb(p_story3)
-        bank_f.begin_segment(0, p_story3, e3, l3, tok)
-        c_names = [c.name.lower() for c in bank_f.candidates]
-        self.assertIn("street artist", c_names)
-        self.assertFalse(any("mural" in n for n in c_names))
+        # Test parser fixes: <det><adj><-ing><noun>, <det><-ly><adj><noun>, and determiner-free prompts
+        from entity_sink.text_entities import extract_noun_chunks
+        self.assertTrue(any("snowflake" in s.head for s in extract_noun_chunks("The single falling snowflake is joined by others.", cfg_f.boilerplate_nouns)))
+        self.assertTrue(any("gardener" in s.head for s in extract_noun_chunks("A gardener plants seeds, waters them.", cfg_f.boilerplate_nouns)))
+        self.assertTrue(any("butter" in s.head for s in extract_noun_chunks("Yellow butter melts on hot toast", cfg_f.boilerplate_nouns)))
+        self.assertTrue(any("door" in s.head for s in extract_noun_chunks("The newly tightened cabinet door settles cleanly.", cfg_f.boilerplate_nouns)))
 
-        # Sole-subject D2 painting prompt MUST keep "vibrant wall painting" (never empty!)
+        # Purely visual Sink-Novelty test: moving street artist (V flips +1 -> -1) vs static mural (V stays +1 -> +1)
+        bank_vis = EntityBank(cfg_f, num_blocks=1)
+        self.assertEqual(bank_vis.get_reanchor_probe_layers(), (0,))
+        p_story3 = "A street artist is spray-painting a large, colorful mural."
+        e3, l3 = _emb(p_story3)
+        bank_vis.begin_segment(0, p_story3, e3, l3, tok)
+        ca_vis = torch.zeros(1, 2 * fs, l3)
+        for c in bank_vis.candidates:
+            if "artist" in c.name.lower():
+                ca_vis[0, fs : fs + 5, c.token_indices] = 5.0
+            elif "mural" in c.name.lower():
+                ca_vis[0, fs + 10 : fs + 16, c.token_indices] = 5.0
+        bank_vis.probe_active = True
+        bank_vis.record_cross_attn(0, ca_vis)
+        bank_vis.finalize_block_probe(num_frames=2, block_start_frame=0)
+        bank_vis.probe_active = False
+        k_vis = torch.ones(1, 2 * fs, 2, 16)
+        v_vis = torch.ones(1, 2 * fs, 2, 16)
+        v_vis[0, fs : fs + 5] = -1.0  # street artist moves; mural stays identical to Frame 0!
+        bank_vis.capture_clean_pass = True
+        bank_vis.capture_clean_block_kv(0, k_vis, v_vis)
+        bank_vis.capture_clean_pass = False
+        bank_vis.clear_pending_captures()
+        bank_vis.maybe_activate_intra_segment(local_window_start_frame=4)
+        promoted_names = [bank_vis.entities[eid].name.lower() for eid in bank_vis.active_ids]
+        self.assertIn("street artist", promoted_names)
+        self.assertFalse(any("mural" in n for n in promoted_names))
+
+        # Sole-subject D2 painting prompt MUST keep "vibrant wall painting" (even if low novelty!)
         bank_d2 = EntityBank(cfg_f, num_blocks=1)
-        self.assertEqual(bank_d2.get_reanchor_probe_layers(), (0,))  # Fallback on tiny 1-block model
         p_d2 = "A vibrant wall painting slowly fades into gray."
         ed2, ld2 = _emb(p_d2)
         bank_d2.begin_segment(0, p_d2, ed2, ld2, tok)

@@ -87,19 +87,13 @@ class EntitySinkConfig:
     scale_switch_attenuation_by_rho: bool = False    # True => scale switch logit bias by orthogonal prompt energy sin^2(theta) * (t/T)^2 * (1-exp(-dt/2))
     preserve_bridge_on_recache: bool = False         # True => preserve exact pre-switch bridge frame (tk-1) K_raw/V across _recache_after_switch
     use_isotropic_scale_rope: bool = False           # True => uniform-scale isotropic similarity RoPE remap (far=small, near=big, zero aspect distortion)
-    filter_static_backdrop_entities: bool = False    # True => exclude static backdrop surfaces (mural/building/etc. & static border spans) from Entity Bank
+    filter_static_backdrop_entities: bool = False    # True => pure visual Sink-Novelty static-backdrop gate (skips Frame-0 static scenery redundant with K_sink)
+    static_sink_novelty_thresh: float = 0.15         # Vocabulary-free visual threshold: V cosine change vs Frame-0 below this => static backdrop
     max_active_entities: int = 3               # Matches the 3 dedicated entity RoPE slots [S, S+1, S+2] (zero slot collisions)
     min_candidate_role_priority: float = 0.55  # Filter low-salience locative/background phrases out of Entity Bank
 
-    # Static architectural / environmental backdrop surfaces anchored by K_sink (used when filter_static_backdrop_entities=True)
-    backdrop_surface_nouns: Tuple[str, ...] = field(default=(
-        "mural", "painting", "graffiti", "building", "buildings", "skyscraper", "skyscrapers",
-        "bridge", "fence", "door", "doorway", "window", "balcony", "stairs", "staircase",
-        "corridor", "pavement", "sidewalk", "road", "highway", "reef", "court", "stage",
-        "counter", "shelf", "shelves", "bookshelf", "roof", "mountain", "mountains",
-        "hill", "hills", "cliff", "beach", "shore", "ocean", "lake", "pond",
-        "meadow", "lawn", "garden", "courtyard", "plaza", "backdrop", "horizon",
-    ))
+    # Optional user-supplied backdrop noun filter (empty by default so v3 relies purely on visual Sink-Novelty, zero hardcoded scenery words!)
+    backdrop_surface_nouns: Tuple[str, ...] = field(default=())
 
     # Extra tracking: abstract / static scene container nouns already anchored by K_sink
     boilerplate_nouns: Tuple[str, ...] = field(default=(
