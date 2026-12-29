@@ -156,12 +156,12 @@ class EntitySinkConfig:
 
     @classmethod
     def looped_readiness_default(cls, **overrides) -> "EntitySinkConfig":
-        """Preset enabling adaptive continuous KV switch attenuation, dual-view Entity KV, and Split-LSE contour gating."""
+        """Preset v1 (verified on D2 @ c7f20b9): adaptive continuous KV switch attenuation, dual-view Entity KV, and Split-LSE."""
         defaults = dict(
             use_looped_readiness=True,
             use_continuous_switch_attenuation=True,
             use_soft_contour_lse_gating=True,
-            enable_zero_lag_t750_reanchor=True,
+            enable_zero_lag_t750_reanchor=False,
             active_only_no_dormant=True,
             b_dorm=0,
             k_max_dormant=0,
@@ -177,6 +177,13 @@ class EntitySinkConfig:
         return cls.spatial_default(**defaults)
 
     @classmethod
+    def zero_lag_corridor_default(cls, **overrides) -> "EntitySinkConfig":
+        """Preset v2 (opt-in): v1 Looped Readiness + Zero-Lag per-frame t=750 localization & Physical Motion Corridor."""
+        defaults = dict(enable_zero_lag_t750_reanchor=True)
+        defaults.update(overrides)
+        return cls.looped_readiness_default(**defaults)
+
+    @classmethod
     def from_dict(cls, cfg_dict: dict | None = None, preset: str | None = None, **overrides) -> "EntitySinkConfig":
         """Construct an EntitySinkConfig from a YAML mapping and optional preset name."""
         merged = dict(cfg_dict or {})
@@ -187,7 +194,9 @@ class EntitySinkConfig:
             merged["boilerplate_nouns"] = tuple(str(x) for x in merged["boilerplate_nouns"])
         merged.update(overrides)
         preset_name = preset or (cfg_dict or {}).get("preset")
-        if preset_name == "looped_readiness":
+        if preset_name == "zero_lag_corridor":
+            obj = cls.zero_lag_corridor_default(**merged)
+        elif preset_name == "looped_readiness":
             obj = cls.looped_readiness_default(**merged)
         elif preset_name == "spatial":
             obj = cls.spatial_default(**merged)

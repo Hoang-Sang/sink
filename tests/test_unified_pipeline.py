@@ -659,7 +659,9 @@ class TestUnifiedPipeline(unittest.TestCase):
 
         gh, gw = 12, 20
         fs = gh * gw
-        cfg = EntitySinkConfig.looped_readiness_default(
+        # Verify v1 looped_readiness_default stays strictly unchanged (enable_zero_lag_t750_reanchor=False)
+        self.assertFalse(EntitySinkConfig.looped_readiness_default().enable_zero_lag_t750_reanchor)
+        cfg = EntitySinkConfig.zero_lag_corridor_default(
             c_max=6 * fs,
             frame_seqlen=fs,
             grid_h=gh,
