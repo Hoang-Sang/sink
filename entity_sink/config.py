@@ -82,8 +82,24 @@ class EntitySinkConfig:
     use_continuous_switch_attenuation: bool = False  # True => continuous self-calibrated 1D logit damping (replaces binary token eviction)
     use_soft_contour_lse_gating: bool = False        # True => Split FlashAttn-2 + Online LSE-Merge with soft cross-attention contour weights
     enable_zero_lag_t750_reanchor: bool = False      # True => live per-frame t=750 localization + velocity physical corridor (zero 1-block lag)
+    clean_anchored_t750_reanchor: bool = False       # True => clean t=0 owns persistent contour/vel/box; t=750 only predicts stateless per-frame offset
+    reanchor_probe_layers: Tuple[int, ...] = ()      # Optional compact subset of mid-semantic layers tapped at t=750 (empty => probe_layers)
+    scale_switch_attenuation_by_rho: bool = False    # True => scale switch logit bias by orthogonal prompt energy sin^2(theta) * (t/T)^2 * (1-exp(-dt/2))
+    preserve_bridge_on_recache: bool = False         # True => preserve exact pre-switch bridge frame (tk-1) K_raw/V across _recache_after_switch
+    use_isotropic_scale_rope: bool = False           # True => uniform-scale isotropic similarity RoPE remap (far=small, near=big, zero aspect distortion)
+    filter_static_backdrop_entities: bool = False    # True => exclude static backdrop surfaces (mural/building/etc. & static border spans) from Entity Bank
     max_active_entities: int = 3               # Matches the 3 dedicated entity RoPE slots [S, S+1, S+2] (zero slot collisions)
     min_candidate_role_priority: float = 0.55  # Filter low-salience locative/background phrases out of Entity Bank
+
+    # Static architectural / environmental backdrop surfaces anchored by K_sink (used when filter_static_backdrop_entities=True)
+    backdrop_surface_nouns: Tuple[str, ...] = field(default=(
+        "mural", "painting", "graffiti", "building", "buildings", "skyscraper", "skyscrapers",
+        "bridge", "fence", "door", "doorway", "window", "balcony", "stairs", "staircase",
+        "corridor", "pavement", "sidewalk", "road", "highway", "reef", "court", "stage",
+        "counter", "shelf", "shelves", "bookshelf", "roof", "mountain", "mountains",
+        "hill", "hills", "cliff", "beach", "shore", "ocean", "lake", "pond",
+        "meadow", "lawn", "garden", "courtyard", "plaza", "backdrop", "horizon",
+    ))
 
     # Extra tracking: abstract / static scene container nouns already anchored by K_sink
     boilerplate_nouns: Tuple[str, ...] = field(default=(
@@ -184,17 +200,44 @@ class EntitySinkConfig:
         return cls.looped_readiness_default(**defaults)
 
     @classmethod
+    def smooth_perspective_default(cls, **overrides) -> "EntitySinkConfig":
+        """Preset v3 (flicker-free + perspective-scaled + clean-anchored):
+        1. Orthogonal-energy sin^2(theta) smooth switch ramp + untouched K_sink + bridge-preserved recache.
+        2. Aspect-preserving isotropic similarity RoPE remap (far objects shrink, near objects grow naturally).
+        3. Static backdrop surface filtering so foreground characters/props keep all 3 Entity Bank slots.
+        4. Clean t=0 persistent anchoring + fast 4-layer stateless t=750 per-frame corridor (<3% overhead).
+        """
+        defaults = dict(
+            readiness_mask_sink_t1000=False,
+            scale_switch_attenuation_by_rho=True,
+            preserve_bridge_on_recache=True,
+            use_isotropic_scale_rope=True,
+            filter_static_backdrop_entities=True,
+            enable_zero_lag_t750_reanchor=True,
+            clean_anchored_t750_reanchor=True,
+            reanchor_probe_layers=(12, 14, 16, 18),
+        )
+        defaults.update(overrides)
+        return cls.looped_readiness_default(**defaults)
+
+    @classmethod
     def from_dict(cls, cfg_dict: dict | None = None, preset: str | None = None, **overrides) -> "EntitySinkConfig":
         """Construct an EntitySinkConfig from a YAML mapping and optional preset name."""
         merged = dict(cfg_dict or {})
         merged.pop("preset", None)
         if "probe_layers" in merged and isinstance(merged["probe_layers"], list):
             merged["probe_layers"] = tuple(int(x) for x in merged["probe_layers"])
+        if "reanchor_probe_layers" in merged and isinstance(merged["reanchor_probe_layers"], list):
+            merged["reanchor_probe_layers"] = tuple(int(x) for x in merged["reanchor_probe_layers"])
         if "boilerplate_nouns" in merged and isinstance(merged["boilerplate_nouns"], list):
             merged["boilerplate_nouns"] = tuple(str(x) for x in merged["boilerplate_nouns"])
+        if "backdrop_surface_nouns" in merged and isinstance(merged["backdrop_surface_nouns"], list):
+            merged["backdrop_surface_nouns"] = tuple(str(x) for x in merged["backdrop_surface_nouns"])
         merged.update(overrides)
         preset_name = preset or (cfg_dict or {}).get("preset")
-        if preset_name == "zero_lag_corridor":
+        if preset_name == "smooth_perspective":
+            obj = cls.smooth_perspective_default(**merged)
+        elif preset_name == "zero_lag_corridor":
             obj = cls.zero_lag_corridor_default(**merged)
         elif preset_name == "looped_readiness":
             obj = cls.looped_readiness_default(**merged)

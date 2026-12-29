@@ -194,6 +194,50 @@ def translate_spatial_indices(
     return h_new * grid_w + w_new
 
 
+def similarity_remap_spatial_indices(
+    spatial_idx: torch.Tensor,
+    src_box: tuple[int, int, int, int],
+    tgt_box: tuple[int, int, int, int],
+    grid_h: int = 30,
+    grid_w: int = 52,
+    mirror_x: bool = False,
+    min_scale: float = 0.5,
+    max_scale: float = 2.0,
+) -> torch.Tensor:
+    """Aspect-preserving isotropic similarity transform `(cy, cx, s_iso)` from `src_box` to `tgt_box`.
+
+    Uses a single uniform scalar scale `s_iso = sqrt(area(tgt_box) / area(src_box))` clamped to
+    `[min_scale, max_scale]` so distant objects shrink naturally with perspective and close objects
+    grow naturally while preserving 100% exact aspect ratio (zero face/body stretching).
+    """
+    if spatial_idx.numel() == 0:
+        return spatial_idx.long()
+
+    sy1, sx1, sy2, sx2 = src_box
+    ty1, tx1, ty2, tx2 = tgt_box
+    src_cy = 0.5 * float(sy1 + sy2)
+    src_cx = 0.5 * float(sx1 + sx2)
+    tgt_cy = 0.5 * float(ty1 + ty2)
+    tgt_cx = 0.5 * float(tx1 + tx2)
+
+    src_h = float(max(1, sy2 - sy1 + 1))
+    src_w = float(max(1, sx2 - sx1 + 1))
+    tgt_h = float(max(1, ty2 - ty1 + 1))
+    tgt_w = float(max(1, tx2 - tx1 + 1))
+    s_iso = ((tgt_h * tgt_w) / max(1.0, src_h * src_w)) ** 0.5
+    s_iso = max(float(min_scale), min(float(max_scale), s_iso))
+
+    s = spatial_idx.long()
+    h = (s // grid_w).clamp(0, grid_h - 1).float()
+    w = (s % grid_w).clamp(0, grid_w - 1).float()
+    if mirror_x:
+        w = float(sx1 + sx2) - w
+
+    h_new = torch.round(tgt_cy + s_iso * (h - src_cy)).long().clamp(0, grid_h - 1)
+    w_new = torch.round(tgt_cx + s_iso * (w - src_cx)).long().clamp(0, grid_w - 1)
+    return h_new * grid_w + w_new
+
+
 def build_region_gated_attn_mask(
     gen_frame: int,
     n_sink: int,

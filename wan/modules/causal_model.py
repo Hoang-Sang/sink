@@ -83,12 +83,12 @@ def causal_rope_apply(x, grid_sizes, freqs, start_frame=0, relative_frame_indice
 
 def _probe_cross_attn_tokens(cross_attn, block_idx: int, x, context, crossattn_cache, entity_bank) -> None:
     """Lightweight side-probe tapping cross-attention maps on `probe_layers` for EntityBank / Looped Readiness."""
-    need_probe = entity_bank.probe_active
-    need_noise_tap = entity_bank.should_tap_noise_cross_attn()
-    need_reanchor_tap = entity_bank.should_tap_reanchor_cross_attn()
-    if not (need_probe or need_noise_tap or need_reanchor_tap):
-        return
-    if block_idx not in entity_bank.cfg.probe_layers or entity_bank.current_valid_len <= 0:
+    in_probe = block_idx in entity_bank.cfg.probe_layers
+    in_reanchor = block_idx in entity_bank.get_reanchor_probe_layers()
+    need_probe = entity_bank.probe_active and in_probe
+    need_noise_tap = entity_bank.should_tap_noise_cross_attn() and in_probe
+    need_reanchor_tap = entity_bank.should_tap_reanchor_cross_attn() and in_reanchor
+    if not (need_probe or need_noise_tap or need_reanchor_tap) or entity_bank.current_valid_len <= 0:
         return
 
     b, l_q, n, d = x.size(0), x.size(1), cross_attn.num_heads, cross_attn.head_dim
@@ -467,8 +467,17 @@ class CausalWanSelfAttention(nn.Module):
                     # Age in frames before bridge frame tk-1: dt=0 on immediate bridge frame -> 1 - exp(0) = 0!
                     idx_pre = torch.arange(pre_sw_len, device=k.device, dtype=torch.long)
                     dt_frames = ((pre_sw_len - 1 - idx_pre) // frame_seqlen).float()
-                    age_weight = 1.0 - torch.exp(-dt_frames)
-                    u_loc[:pre_sw_len] = noise_frac * age_weight * conflict_1f[s_loc[:pre_sw_len]]
+                    if entity_bank.cfg.scale_switch_attenuation_by_rho:
+                        # Parameter-free orthogonal prompt energy sin^2(theta) = 1 - cos^2(theta),
+                        # quadratic noise ramp (t/T)^2, and smoother bridge decay 1 - exp(-dt / 2).
+                        cos_p = 1.0 - max(0.0, min(1.0, float(entity_bank._switch_rho)))
+                        rho_energy = max(0.0, 1.0 - cos_p * cos_p)
+                        step_weight = rho_energy * (noise_frac * noise_frac)
+                        age_weight = 1.0 - torch.exp(-0.5 * dt_frames)
+                    else:
+                        step_weight = noise_frac
+                        age_weight = 1.0 - torch.exp(-dt_frames)
+                    u_loc[:pre_sw_len] = step_weight * age_weight * conflict_1f[s_loc[:pre_sw_len]]
                 base_u_parts.append(u_loc)
             n_local_used = int(k_loc.shape[1])
 

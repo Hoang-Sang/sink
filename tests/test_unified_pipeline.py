@@ -152,13 +152,13 @@ class TestUnifiedPipeline(unittest.TestCase):
                     "rope_max_frames": 12,
                     "rope_mode": rope_mode,
                     "b_ent": 8,
-                    "b_dorm": 0 if arm == "looped_readiness" else 16,
+                    "b_dorm": 0 if arm in ("looped_readiness", "smooth_perspective") else 16,
                     "m_min": 2,
                     "m_max": 8,
                     "probe_layers": [0, 1],
                     "empty_bank_control": (arm == "empty_bank"),
                 },
-                preset="looped_readiness" if arm == "looped_readiness" else "spatial",
+                preset=arm if arm in ("looped_readiness", "smooth_perspective") else "spatial",
             )
 
         torch.manual_seed(42)
@@ -192,12 +192,12 @@ class TestUnifiedPipeline(unittest.TestCase):
             self.assertLessEqual(pipe.last_telemetry["max_active_kv_tokens"], local_attn * fs)
 
     def test_selfforcing_all_arms(self) -> None:
-        for arm in ("stock", "empty_bank", "entity_sink", "looped_readiness"):
+        for arm in ("stock", "empty_bank", "entity_sink", "looped_readiness", "smooth_perspective"):
             with self.subTest(arm=arm):
                 self._run_interactive_backbone("selfforcing", sink_size=0, rope_mode="relativistic", recache=False, arm=arm)
 
     def test_longlive_all_arms(self) -> None:
-        for arm in ("stock", "empty_bank", "entity_sink", "looped_readiness"):
+        for arm in ("stock", "empty_bank", "entity_sink", "looped_readiness", "smooth_perspective"):
             with self.subTest(arm=arm):
                 self._run_interactive_backbone("longlive", sink_size=1, rope_mode="native_absolute", recache=True, arm=arm)
 
@@ -776,6 +776,195 @@ class TestUnifiedPipeline(unittest.TestCase):
         corr = build_physical_corridor_2d(prior_2d.reshape(-1), (0.0, 4.0), grid_h=gh, grid_w=gw)
         self.assertGreater(float(corr[6 * gw + 8].item()), 0.5)
         self.assertLess(float(corr[0 * gw + 19].item()), 0.05)
+
+    def test_smooth_perspective_v3_preset_all_four_fixes(self) -> None:
+        """Verify v3 smooth_perspective_default: sin^2(theta) switch ramp, isotropic scale RoPE, backdrop filter, clean-anchored t=750."""
+        from entity_sink.entity_bank import EntityRecord
+        from entity_sink.rope_ragged import compute_spatial_box, similarity_remap_spatial_indices
+        from tests.test_entity_sink import _MockTokenizer
+        from wan.modules.causal_model import CausalWanSelfAttention
+
+        # 0. v1 & v2 presets MUST stay 100% untouched
+        v1 = EntitySinkConfig.looped_readiness_default()
+        v2 = EntitySinkConfig.zero_lag_corridor_default()
+        v3 = EntitySinkConfig.smooth_perspective_default()
+        self.assertFalse(v1.scale_switch_attenuation_by_rho)
+        self.assertFalse(v1.use_isotropic_scale_rope)
+        self.assertFalse(v1.filter_static_backdrop_entities)
+        self.assertFalse(v1.preserve_bridge_on_recache)
+        self.assertFalse(v1.clean_anchored_t750_reanchor)
+        self.assertFalse(v2.clean_anchored_t750_reanchor)
+        self.assertTrue(v3.scale_switch_attenuation_by_rho)
+        self.assertTrue(v3.preserve_bridge_on_recache)
+        self.assertTrue(v3.use_isotropic_scale_rope)
+        self.assertTrue(v3.filter_static_backdrop_entities)
+        self.assertTrue(v3.clean_anchored_t750_reanchor)
+        self.assertFalse(v3.readiness_mask_sink_t1000)
+        self.assertEqual(v3.reanchor_probe_layers, (12, 14, 16, 18))
+
+        # 1. Fix 2: Isotropic similarity RoPE remap shrinks far objects & grows near objects while preserving aspect ratio
+        gh, gw = 30, 52
+        # Build a 10x6 foreground block centered around (15, 15): rows 10..19, cols 12..17
+        pts = [r * gw + c for r in range(10, 20) for c in range(12, 18)]
+        s_src = torch.tensor(pts, dtype=torch.long)
+        src_box = compute_spatial_box(s_src, grid_h=gh, grid_w=gw)
+        self.assertEqual(src_box, (10, 12, 19, 17))
+        # Move far away down alley: target box half-scale (5x3) around (12, 35)
+        far_box = (10, 34, 14, 36)
+        s_far = similarity_remap_spatial_indices(s_src, src_box, far_box, grid_h=gh, grid_w=gw)
+        fy1, fx1, fy2, fx2 = compute_spatial_box(s_far, grid_h=gh, grid_w=gw)
+        # Span shrinks cleanly (~0.5x in BOTH height and width)
+        self.assertLessEqual(fy2 - fy1, 5)
+        self.assertLessEqual(fx2 - fx1, 3)
+        self.assertGreaterEqual(fx1, 32)
+        # Move closer: target box 1.6x scale around (15, 25) -> grows proportionally without collapsing
+        near_box = (7, 20, 22, 29)
+        s_near = similarity_remap_spatial_indices(s_src, src_box, near_box, grid_h=gh, grid_w=gw)
+        ny1, nx1, ny2, nx2 = compute_spatial_box(s_near, grid_h=gh, grid_w=gw)
+        self.assertGreater(ny2 - ny1, 11)
+        self.assertGreater(nx2 - nx1, 6)
+
+        # 2. Fix 3: Static backdrop filter drops "mural" when "street artist" exists, keeps "painting" when sole subject
+        tok = _MockTokenizer()
+        fs = 16
+        cfg_f = EntitySinkConfig.smooth_perspective_default(
+            c_max=6 * fs, frame_seqlen=fs, grid_h=4, grid_w=4, sink_frames=1, local_attn_size=6,
+            rope_max_frames=16, b_ent=12, m_min=2, m_max=6, probe_layers=(0,),
+        )
+        bank_f = EntityBank(cfg_f, num_blocks=30)
+        self.assertEqual(bank_f.get_reanchor_probe_layers(), (12, 14, 16, 18))
+
+        def _emb(text):
+            ids, _ = tok([text], return_mask=True)
+            l = int(ids.shape[1])
+            return torch.randn(1, l, 16), l
+
+        p_story3 = "A street artist in a paint-splattered jumpsuit is spray-painting a large, colorful mural on a brick wall."
+        e3, l3 = _emb(p_story3)
+        bank_f.begin_segment(0, p_story3, e3, l3, tok)
+        c_names = [c.name.lower() for c in bank_f.candidates]
+        self.assertIn("street artist", c_names)
+        self.assertFalse(any("mural" in n for n in c_names))
+
+        # Sole-subject D2 painting prompt MUST keep "vibrant wall painting" (never empty!)
+        bank_d2 = EntityBank(cfg_f, num_blocks=1)
+        self.assertEqual(bank_d2.get_reanchor_probe_layers(), (0,))  # Fallback on tiny 1-block model
+        p_d2 = "A vibrant wall painting slowly fades into gray."
+        ed2, ld2 = _emb(p_d2)
+        bank_d2.begin_segment(0, p_d2, ed2, ld2, tok)
+        self.assertTrue(any("painting" in c.name.lower() for c in bank_d2.candidates))
+
+        # 3. Fix 4: Clean-anchored t=750 does NOT overwrite persistent clean contour_map / target_box / prev_centroid
+        gh2, gw2 = 12, 20
+        fs2 = gh2 * gw2
+        cfg_ca = EntitySinkConfig.smooth_perspective_default(
+            c_max=6 * fs2, frame_seqlen=fs2, grid_h=gh2, grid_w=gw2, sink_frames=1, local_attn_size=6,
+            rope_max_frames=16, b_ent=24, m_min=4, m_max=16, probe_layers=(0,),
+        )
+        bank_ca = EntityBank(cfg_ca, num_blocks=1)
+        prior_2d = torch.zeros(gh2, gw2)
+        prior_2d[5:8, 3:6] = 1.0
+        s_init = torch.nonzero(prior_2d.reshape(-1) > 0, as_tuple=False).squeeze(-1).to(torch.int16)
+        rec = EntityRecord(
+            entity_id=1, name="street artist", head="artist", birth_segment=0,
+            token_embeds=torch.ones(2, 8), spatial_idx=s_init,
+            k_blocks={0: torch.randn(1, s_init.numel(), 2, 16)},
+            v_blocks={0: torch.randn(1, s_init.numel(), 2, 16)},
+            last_active_segment=0, status="active", quota=int(s_init.numel()),
+            target_box=(5, 3, 7, 5), contour_map=prior_2d.reshape(-1).clone(),
+            prev_centroid=(6.0, 4.0), vel_yx=(0.0, 2.0), cur_token_indices=[0, 1],
+        )
+        bank_ca.entities[1] = rec
+        bank_ca.active_ids = [1]
+        bank_ca.current_valid_len = 4
+        bank_ca.current_step_idx = 1
+        ca_3f = torch.zeros(3, gh2, gw2, 4)
+        for fi, cx_t in enumerate([6, 8, 10]):
+            ca_3f[fi, 5:8, cx_t - 1 : cx_t + 2, 0:2] = 1.0
+        bank_ca.record_reanchor_cross_attn(0, ca_3f.reshape(1, 3 * fs2, 4))
+        bank_ca.finalize_zero_lag_reanchor(num_frames=3)
+
+        # Live temporary per-frame tracking is populated, while persistent clean state stays untouched!
+        self.assertIsNotNone(rec.contour_map_frames)
+        self.assertIsNotNone(rec.live_target_box)
+        self.assertGreaterEqual(rec.live_target_box[1], 6)
+        self.assertEqual(rec.target_box, (5, 3, 7, 5))
+        self.assertEqual(rec.prev_centroid, (6.0, 4.0))
+        self.assertTrue(torch.allclose(rec.contour_map, prior_2d.reshape(-1)))
+
+        # Clean t=0 pass MUST still update persistent target_box, contour_map, and velocity!
+        bank_ca.probe_active = True
+        bank_ca.record_cross_attn(0, ca_3f.reshape(1, 3 * fs2, 4))
+        bank_ca.finalize_block_probe(num_frames=3, block_start_frame=3)
+        bank_ca.probe_active = False
+        self.assertGreater(rec.prev_centroid[1], 4.5)
+        self.assertGreater(rec.vel_yx[1], 0.0)
+        self.assertGreater(rec.target_box[1], 3)
+        bank_ca.finish_block()
+        self.assertIsNone(rec.live_target_box)
+        self.assertIsNone(rec.contour_map_frames)
+
+        # 4. Fix 1: sin^2(theta) scaled switch attenuation fires cleanly on step 0 & 1 without NaNs and with smaller effect on tiny rho
+        torch.manual_seed(7)
+        attn = CausalWanSelfAttention(dim=96, num_heads=2, local_attn_size=6, sink_size=1)
+        attn.max_attention_size = 6 * fs
+        freqs = torch.polar(torch.ones(16, 24, dtype=torch.float64), torch.zeros(16, 24, dtype=torch.float64))
+        kv_cache = {
+            "k": torch.randn(1, 6 * fs, 2, 48),
+            "v": torch.randn(1, 6 * fs, 2, 48),
+            "global_end_index": torch.tensor([6 * fs], dtype=torch.long),
+            "local_end_index": torch.tensor([6 * fs], dtype=torch.long),
+        }
+        q = torch.randn(1, 2 * fs, 2, 48)
+        k = torch.randn(1, 2 * fs, 2, 48)
+        v = torch.randn(1, 2 * fs, 2, 48)
+        grid_sizes = torch.tensor([[2, 4, 4]], dtype=torch.long)
+        seed = torch.zeros(fs); seed[:6] = 1.0
+
+        cfg_v3 = EntitySinkConfig.smooth_perspective_default(
+            c_max=6 * fs, frame_seqlen=fs, grid_h=4, grid_w=4, sink_frames=1, local_attn_size=6,
+            rope_max_frames=16, rope_mode="relativistic", b_ent=8, m_min=2, m_max=8, probe_layers=(0,),
+        )
+        bank_v3 = EntityBank(cfg_v3, num_blocks=1)
+        bank_v3.reset()
+        bank_v3._switch_pred_seed = seed
+        bank_v3._switch_live_seed = seed
+        bank_v3._switch_rho = 0.12
+        bank_v3.readiness_blocks_remaining = 1
+        bank_v3.note_switch_frame(6)
+        bank_v3.current_step_idx = 0
+        out_v3, _ = attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank_v3, block_idx=0)
+        self.assertTrue(torch.isfinite(out_v3).all())
+        self.assertEqual(bank_v3.telemetry["continuous_switch_attn_calls"], 1)
+
+        # Zero-rho switch skips attenuation completely (zero flicker on identical prompt!)
+        bank_v3._switch_rho = 0.0
+        out_zero, _ = attn._forward_entity_sink(q, k, v, grid_sizes, freqs, kv_cache, 6 * fs, False, bank_v3, block_idx=0)
+        self.assertTrue(torch.isfinite(out_zero).all())
+        self.assertEqual(bank_v3.telemetry["continuous_switch_attn_calls"], 1)
+
+        # 5. End-to-end continuous LongLive recache test: verifies bridge_preserved_recaches == 1
+        args_ll = _make_args(backbone="longlive", sink_size=1, local_attn_size=4, recache=True)
+        gen_ll = _TinyGeneratorWrapper(sink_size=1, local_attn_size=4, frame_seqlen=fs)
+        pipe_ll = InteractiveCausalInferencePipeline(
+            args_ll, device=torch.device("cpu"), generator=gen_ll, text_encoder=_TinyTextEncoder(), vae=_TinyVAE()
+        )
+        es_ll = EntitySinkConfig.smooth_perspective_default(
+            c_max=4 * fs, frame_seqlen=fs, grid_h=4, grid_w=4, sink_frames=1, local_attn_size=4,
+            rope_max_frames=12, rope_mode="native_absolute", b_ent=8, m_min=2, m_max=8, probe_layers=(0, 1),
+            camera_cut_sim_thresh=-1.0, camera_cut_on_disjoint_cast=False,
+        )
+        torch.manual_seed(42)
+        vid_ll, _ = pipe_ll.inference_interactive(
+            noise=torch.randn(1, 8, 4, 8, 8),
+            text_prompts_list=[["A street artist paints."], ["The street artist smiles."]],
+            switch_frame_indices=[4],
+            entity_cfg=es_ll,
+            return_latents=True,
+        )
+        self.assertTrue(torch.isfinite(vid_ll).all())
+        self.assertEqual(int(pipe_ll.last_telemetry.get("bridge_preserved_recaches", 0)), 1)
+        self.assertLessEqual(int(pipe_ll.last_telemetry["max_active_kv_tokens"]), 4 * fs)
 
     def test_block_schedule_validation(self) -> None:
         self.assertEqual(build_block_schedule(9, 3, independent_first_frame=False), [3, 3, 3])

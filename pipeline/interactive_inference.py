@@ -161,6 +161,22 @@ class InteractiveCausalInferencePipeline(CausalInferencePipeline):
                             int(self.kv_cache1[0]["local_end_index"].item())
                             >= min(self.local_attn_size, current_start_frame) * self.frame_seq_length
                         ):
+                            bridge_snap = None
+                            fs_tok = self.frame_seq_length
+                            if (
+                                bank is not None
+                                and bank.cfg.preserve_bridge_on_recache
+                                and switch_mode == "continuous"
+                            ):
+                                le_before = int(self.kv_cache1[0]["local_end_index"].item())
+                                if le_before >= fs_tok:
+                                    bridge_snap = [
+                                        (
+                                            c["k"][:, le_before - fs_tok : le_before].clone(),
+                                            c["v"][:, le_before - fs_tok : le_before].clone(),
+                                        )
+                                        for c in self.kv_cache1
+                                    ]
                             if bank is not None:
                                 bank.probe_active = False
                                 bank.capture_clean_pass = False
@@ -170,6 +186,15 @@ class InteractiveCausalInferencePipeline(CausalInferencePipeline):
                             finally:
                                 if bank is not None:
                                     bank.in_recache_pass = False
+                            if bridge_snap is not None:
+                                le_after = int(self.kv_cache1[0]["local_end_index"].item())
+                                if le_after >= fs_tok:
+                                    for c, (bk, bv) in zip(self.kv_cache1, bridge_snap):
+                                        c["k"][:, le_after - fs_tok : le_after].copy_(bk)
+                                        c["v"][:, le_after - fs_tok : le_after].copy_(bv)
+                                    bank.telemetry["bridge_preserved_recaches"] = (
+                                        int(bank.telemetry.get("bridge_preserved_recaches", 0)) + 1
+                                    )
 
                 # Optional training-free region guidance & shot background appearance stabilization
                 edit_boxes = shot_plan.get("edit_boxes") if shot_plan else None

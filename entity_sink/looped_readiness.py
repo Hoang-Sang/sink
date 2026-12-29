@@ -99,6 +99,31 @@ def looped_grn_propagate(
     return z.reshape(fs)
 
 
+def looped_grn_propagate_batch(
+    seeds_f: torch.Tensor,
+    num_passes: int = 2,
+    grid_h: int = 30,
+    grid_w: int = 52,
+) -> torch.Tensor:
+    """Vectorized isotropic 7x7 Gaussian + GRN propagation across `[F, H*W]` frames in one batched op.
+
+    Used on live `t = 750` frames so zero stale previous-block silhouette edges pull moving entities
+    backward while running ~10x faster than per-frame Python loops.
+    """
+    fs = grid_h * grid_w
+    num_f = int(seeds_f.shape[0])
+    z = normalize_map_01(F.relu(seeds_f.float().reshape(num_f, 1, grid_h, grid_w)))
+    if num_passes <= 0 or float(z.max().item()) <= 1e-6:
+        return z.reshape(num_f, fs)
+    g_kern = _gaussian_kernel_7x7(z.device, z.dtype)
+    for _ in range(int(num_passes)):
+        z_pad = F.pad(z, (3, 3, 3, 3), mode="replicate")
+        prop = F.conv2d(z_pad, g_kern)
+        comp = normalize_map_01(grn_2d_competition(prop))
+        z = normalize_map_01(0.5 * z + 0.5 * comp)
+    return z.reshape(num_f, fs)
+
+
 def compute_soft_centroid_2d(
     map_1f: torch.Tensor,
     grid_h: int = 30,

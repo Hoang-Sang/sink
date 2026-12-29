@@ -15,12 +15,14 @@ from .looped_readiness import (
     compute_prompt_diff_weights,
     compute_soft_centroid_2d,
     looped_grn_propagate,
+    looped_grn_propagate_batch,
     normalize_map_01,
 )
 from .rope_ragged import (
     build_soft_contour_ent_log_bias,
     compute_spatial_box,
     remap_spatial_indices,
+    similarity_remap_spatial_indices,
     translate_spatial_indices,
 )
 from .text_entities import (
@@ -116,6 +118,7 @@ class EntityRecord:
     src_box: Optional[Tuple[int, int, int, int]] = None
     views: List[EntityView] = field(default_factory=list)
     target_box: Optional[Tuple[int, int, int, int]] = None
+    live_target_box: Optional[Tuple[int, int, int, int]] = None
     manual_target_box: bool = False
     mirror_x: bool = False
     fg_focus: float = 1.0
@@ -227,6 +230,7 @@ class EntityBank:
             "lse_split_attn_calls": 0,
             "continuous_switch_attn_calls": 0,
             "zero_lag_t750_reanchor_calls": 0,
+            "bridge_preserved_recaches": 0,
             "multiview_cross_seg_captures": 0,
             "looped_readiness_switches": [],
             "segments": [],
@@ -484,6 +488,11 @@ class EntityBank:
         self._cached_ent_log_bias = None
 
         spans = extract_noun_chunks(cleaned, self.cfg.boilerplate_nouns)
+        if self.cfg.filter_static_backdrop_entities and spans:
+            backdrop_set = {w.lower() for w in self.cfg.backdrop_surface_nouns}
+            non_backdrop = [sp for sp in spans if sp.head.lower() not in backdrop_set]
+            if non_backdrop:
+                spans = non_backdrop
         span_tokens = align_spans_to_umt5_tokens(cleaned, spans, tokenizer_wrapper)
 
         # Align every active entity's tokens in the CURRENT segment prompt for live 2D re-anchoring & multi-view capture
@@ -493,6 +502,7 @@ class EntityBank:
             rec.pending_view_capture = False
             rec._pending_view_target = None
             rec.contour_map_frames = None
+            rec.live_target_box = None
             if self.current_switch_mode == "camera_cut":
                 rec.prev_centroid = None
                 rec.vel_yx = (0.0, 0.0)
@@ -598,6 +608,14 @@ class EntityBank:
         self._probe_maps[block_idx] = ca_cpu
         self.telemetry["probe_blocks_recorded"] = int(self.telemetry["probe_blocks_recorded"]) + 1
 
+    def get_reanchor_probe_layers(self) -> Tuple[int, ...]:
+        """Return compact mid-semantic layer subset tapped at `t = 750` (falls back to `probe_layers`)."""
+        if self.cfg.reanchor_probe_layers:
+            valid = tuple(i for i in self.cfg.reanchor_probe_layers if 0 <= i < self.num_blocks)
+            if valid:
+                return valid
+        return self.cfg.probe_layers
+
     def should_tap_reanchor_cross_attn(self) -> bool:
         """Return True on the free-motion step right before entity injection (e.g. `t = 750`, `step_idx == 1`)."""
         target_step = int(self.cfg.entity_inject_from_step) - 1
@@ -666,43 +684,70 @@ class EntityBank:
             else:
                 gate = torch.ones(fs, dtype=torch.float32)
 
-            cm_frames: List[torch.Tensor] = []
-            for f_i in range(num_frames):
-                seed_f = F.relu(scores_e[f_i]) * gate
+            if self.cfg.clean_anchored_t750_reanchor:
+                # Stateless, fast vectorized isotropic GRN anchored to CLEAN t=0 contour & velocity:
+                # - Zero stale previous-block silhouette edges pulling moving objects backward.
+                # - NEVER overwrites persistent clean contour_map / target_box / prev_centroid / vel_yx.
+                seeds_f = F.relu(scores_e) * gate.unsqueeze(0)  # [F, fs]
                 if self.cfg.use_looped_readiness:
-                    cm_f = looped_grn_propagate(
-                        seed_f,
-                        num_passes=3,
-                        patch_features=self.last_patch_features,
+                    cm_stack = looped_grn_propagate_batch(
+                        seeds_f,
+                        num_passes=2,
                         grid_h=self.cfg.grid_h,
                         grid_w=self.cfg.grid_w,
                     ).detach().float().cpu().clamp(0.0, 1.0)
                 else:
-                    cm_f = normalize_map_01(seed_f.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(fs).cpu()
-                cm_frames.append(cm_f)
+                    cm_stack = normalize_map_01(
+                        seeds_f.view(num_frames, 1, self.cfg.grid_h, self.cfg.grid_w)
+                    ).view(num_frames, fs).cpu()
+                rec.contour_map_frames = cm_stack
+                cm_mean = cm_stack.mean(dim=0)
+                mu_c = float(cm_mean.mean().item())
+                sig_c = float(cm_mean.std().item())
+                above_c = int((cm_mean > (mu_c + self.cfg.kappa_mask * sig_c)).sum().item())
+                m_e = max(k_score, min(m_max_cap, above_c))
+                _, top_idx = torch.topk(cm_mean, k=m_e, dim=-1)
+                rec.live_target_box = compute_spatial_box(
+                    top_idx.to(torch.int16).cpu(), self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10
+                )
+            else:
+                cm_frames: List[torch.Tensor] = []
+                for f_i in range(num_frames):
+                    seed_f = F.relu(scores_e[f_i]) * gate
+                    if self.cfg.use_looped_readiness:
+                        cm_f = looped_grn_propagate(
+                            seed_f,
+                            num_passes=3,
+                            patch_features=self.last_patch_features,
+                            grid_h=self.cfg.grid_h,
+                            grid_w=self.cfg.grid_w,
+                        ).detach().float().cpu().clamp(0.0, 1.0)
+                    else:
+                        cm_f = normalize_map_01(seed_f.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(fs).cpu()
+                    cm_frames.append(cm_f)
 
-            cm_stack = torch.stack(cm_frames, dim=0)  # [F, fs]
-            rec.contour_map_frames = cm_stack
-            rec.contour_map = cm_frames[-1]
+                cm_stack = torch.stack(cm_frames, dim=0)  # [F, fs]
+                rec.contour_map_frames = cm_stack
+                rec.contour_map = cm_frames[-1]
 
-            # Zero-lag box from current block's live per-frame trajectory (no 0.5-EMA backward drag)
-            cm_mean = cm_stack.mean(dim=0)
-            mu_c = float(cm_mean.mean().item())
-            sig_c = float(cm_mean.std().item())
-            above_c = int((cm_mean > (mu_c + self.cfg.kappa_mask * sig_c)).sum().item())
-            m_e = max(k_score, min(m_max_cap, above_c))
-            _, top_idx = torch.topk(cm_mean, k=m_e, dim=-1)
-            rec.target_box = compute_spatial_box(
-                top_idx.to(torch.int16).cpu(), self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10
-            )
+                # Zero-lag box from current block's live per-frame trajectory (no 0.5-EMA backward drag)
+                cm_mean = cm_stack.mean(dim=0)
+                mu_c = float(cm_mean.mean().item())
+                sig_c = float(cm_mean.std().item())
+                above_c = int((cm_mean > (mu_c + self.cfg.kappa_mask * sig_c)).sum().item())
+                m_e = max(k_score, min(m_max_cap, above_c))
+                _, top_idx = torch.topk(cm_mean, k=m_e, dim=-1)
+                rec.target_box = compute_spatial_box(
+                    top_idx.to(torch.int16).cpu(), self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10
+                )
 
-            # Update per-entity physical centroid & smoothed 2D velocity for the next block's corridor
-            cy, cx = compute_soft_centroid_2d(cm_frames[-1], self.cfg.grid_h, self.cfg.grid_w)
-            if rec.prev_centroid is not None:
-                raw_vy = cy - rec.prev_centroid[0]
-                raw_vx = cx - rec.prev_centroid[1]
-                rec.vel_yx = (0.5 * rec.vel_yx[0] + 0.5 * raw_vy, 0.5 * rec.vel_yx[1] + 0.5 * raw_vx)
-            rec.prev_centroid = (cy, cx)
+                # Update per-entity physical centroid & smoothed 2D velocity for the next block's corridor
+                cy, cx = compute_soft_centroid_2d(cm_frames[-1], self.cfg.grid_h, self.cfg.grid_w)
+                if rec.prev_centroid is not None:
+                    raw_vy = cy - rec.prev_centroid[0]
+                    raw_vx = cx - rec.prev_centroid[1]
+                    rec.vel_yx = (0.5 * rec.vel_yx[0] + 0.5 * raw_vy, 0.5 * rec.vel_yx[1] + 0.5 * raw_vx)
+                rec.prev_centroid = (cy, cx)
             updated_any = True
 
         if updated_any:
@@ -854,6 +899,7 @@ class EntityBank:
         self._cached_ent_log_bias = None
         for rec in self.entities.values():
             rec.contour_map_frames = None
+            rec.live_target_box = None
         if self.readiness_blocks_remaining > 0:
             self.readiness_blocks_remaining -= 1
 
@@ -915,7 +961,11 @@ class EntityBank:
 
                 sel_e = cur_map_e
                 cm_e_cpu: Optional[torch.Tensor] = None
-                has_live_t750 = bool(self.cfg.enable_zero_lag_t750_reanchor and rec.contour_map_frames is not None)
+                skip_clean_reanchor = bool(
+                    self.cfg.enable_zero_lag_t750_reanchor
+                    and (not self.cfg.clean_anchored_t750_reanchor)
+                    and rec.contour_map_frames is not None
+                )
                 if self.cfg.use_looped_readiness:
                     cm_e = looped_grn_propagate(
                         F.relu(cur_map_e),
@@ -926,18 +976,26 @@ class EntityBank:
                     ).to(device=cur_map_e.device, dtype=cur_map_e.dtype)
                     sel_e = (cur_map_e - mu_e) / (sig_e + 1e-6) + (cm_e - cm_e.mean()) / (cm_e.std() + 1e-6)
                     cm_e_cpu = cm_e.detach().float().cpu().clamp(0.0, 1.0)
-                    if not has_live_t750:
+                    if not skip_clean_reanchor:
                         if rec.contour_map is None or rec.contour_map.numel() != fs:
                             rec.contour_map = cm_e_cpu
                         else:
                             rec.contour_map = (0.5 * rec.contour_map + 0.5 * cm_e_cpu).clamp(0.0, 1.0)
-                        if rec.prev_centroid is None:
+                        if self.cfg.clean_anchored_t750_reanchor:
+                            cy_c, cx_c = compute_soft_centroid_2d(cm_e_cpu, self.cfg.grid_h, self.cfg.grid_w)
+                            if rec.prev_centroid is not None:
+                                rec.vel_yx = (
+                                    0.5 * rec.vel_yx[0] + 0.5 * (cy_c - rec.prev_centroid[0]),
+                                    0.5 * rec.vel_yx[1] + 0.5 * (cx_c - rec.prev_centroid[1]),
+                                )
+                            rec.prev_centroid = (cy_c, cx_c)
+                        elif rec.prev_centroid is None:
                             rec.prev_centroid = compute_soft_centroid_2d(cm_e_cpu, self.cfg.grid_h, self.cfg.grid_w)
                         self._cached_ent_log_bias = None
                 _, top_idx_e = torch.topk(sel_e, k=m_e, dim=-1)
                 top_idx_i16 = top_idx_e.to(torch.int16).cpu()
 
-                if self.cfg.auto_2d_reanchor and (not rec.manual_target_box) and (not has_live_t750):
+                if self.cfg.auto_2d_reanchor and (not rec.manual_target_box) and (not skip_clean_reanchor):
                     # Quantile-trimmed box prevents 1-2 noisy outlier patches from exploding centroid/box
                     new_box = compute_spatial_box(top_idx_i16, self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10)
                     if rec.target_box is None:
@@ -1282,6 +1340,13 @@ class EntityBank:
                 continue
             if cand.best_spatial_idx is None or len(cand.best_k) == 0 or cand.best_global_frame < 0:
                 continue
+            if (
+                self.cfg.filter_static_backdrop_entities
+                and cand.sink_novelty < 0.12
+                and cand.fg_focus < 0.70
+                and (bool(self.active_ids) or any(c is not cand and c.sink_novelty >= 0.12 for c in self.candidates))
+            ):
+                continue
             if cand.best_global_frame < local_window_start_frame:
                 # Protect recurring foreground subjects: do not let a lower-priority newborn prop
                 # displace an already-active higher-priority recurring character!
@@ -1377,6 +1442,13 @@ class EntityBank:
             if cand.promoted_entity_id is not None:
                 continue  # Already promoted intra-segment
             if cand.best_spatial_idx is None or len(cand.best_k) == 0:
+                continue
+            if (
+                self.cfg.filter_static_backdrop_entities
+                and cand.sink_novelty < 0.12
+                and cand.fg_focus < 0.70
+                and (bool(self.active_ids) or any(c is not cand and c.sink_novelty >= 0.12 for c in self.candidates))
+            ):
                 continue
             if prev_seg == 0 and self.cfg.use_p1_sink_masking:
                 self.p1_sink_entities.append((
@@ -1607,10 +1679,25 @@ class EntityBank:
                 v_part = vw.v_blocks[block_idx][:, :v_take].to(device=device, dtype=dtype)
                 s_part = vw.spatial_idx[:v_take].to(device=device, dtype=torch.long)
 
-                if self.cfg.enable_spatial_rope_remap and (rec.target_box is not None or rec.mirror_x):
-                    tgt_box = rec.target_box if rec.target_box is not None else vw.src_box
+                eff_target_box = (
+                    rec.live_target_box
+                    if (rec.live_target_box is not None and not rec.manual_target_box)
+                    else rec.target_box
+                )
+                if self.cfg.enable_spatial_rope_remap and (eff_target_box is not None or rec.mirror_x):
+                    tgt_box = eff_target_box if eff_target_box is not None else vw.src_box
                     if rec.manual_target_box:
                         s_part = remap_spatial_indices(
+                            s_part,
+                            src_box=vw.src_box,
+                            tgt_box=tgt_box,
+                            grid_h=self.cfg.grid_h,
+                            grid_w=self.cfg.grid_w,
+                            mirror_x=rec.mirror_x,
+                        )
+                    elif self.cfg.use_isotropic_scale_rope:
+                        # Aspect-preserving isotropic similarity transform: far=small, near=big, zero distortion
+                        s_part = similarity_remap_spatial_indices(
                             s_part,
                             src_box=vw.src_box,
                             tgt_box=tgt_box,
@@ -1637,7 +1724,12 @@ class EntityBank:
                 cursor += v_take
 
             if cursor > ent_start:
-                ent_slices.append((ent_start, cursor, rec.target_box))
+                eff_slice_box = (
+                    rec.live_target_box
+                    if (rec.live_target_box is not None and not rec.manual_target_box)
+                    else rec.target_box
+                )
+                ent_slices.append((ent_start, cursor, eff_slice_box))
                 slice_eids.append(eid)
 
         if not k_parts:
