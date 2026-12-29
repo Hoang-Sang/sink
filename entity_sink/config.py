@@ -81,6 +81,7 @@ class EntitySinkConfig:
     readiness_mask_sink_t1000: bool = True     # Attenuate conflicted foreground patches in K_sink at t=1000 only to stop Frame-0 snap-back
     use_continuous_switch_attenuation: bool = False  # True => continuous self-calibrated 1D logit damping (replaces binary token eviction)
     use_soft_contour_lse_gating: bool = False        # True => Split FlashAttn-2 + Online LSE-Merge with soft cross-attention contour weights
+    enable_zero_lag_t750_reanchor: bool = False      # True => live per-frame t=750 localization + velocity physical corridor (zero 1-block lag)
     max_active_entities: int = 3               # Matches the 3 dedicated entity RoPE slots [S, S+1, S+2] (zero slot collisions)
     min_candidate_role_priority: float = 0.55  # Filter low-salience locative/background phrases out of Entity Bank
 
@@ -160,6 +161,7 @@ class EntitySinkConfig:
             use_looped_readiness=True,
             use_continuous_switch_attenuation=True,
             use_soft_contour_lse_gating=True,
+            enable_zero_lag_t750_reanchor=True,
             active_only_no_dormant=True,
             b_dorm=0,
             k_max_dormant=0,

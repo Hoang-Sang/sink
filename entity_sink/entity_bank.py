@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from .config import EntitySinkConfig
 from .looped_readiness import (
     advect_map_2d,
+    build_physical_corridor_2d,
     compute_prompt_diff_weights,
     compute_soft_centroid_2d,
     looped_grn_propagate,
@@ -121,7 +122,10 @@ class EntityRecord:
     sink_novelty: float = 0.5
     role_priority: float = 1.0
     active_segment_count: int = 1
-    contour_map: Optional[torch.Tensor] = None  # [frame_seqlen] smooth [0, 1] Looped-GRN ownership map
+    contour_map: Optional[torch.Tensor] = None         # [frame_seqlen] latest smooth [0, 1] Looped-GRN ownership map
+    contour_map_frames: Optional[torch.Tensor] = None  # [gen_frame, frame_seqlen] live per-frame t=750 contour maps
+    prev_centroid: Optional[Tuple[float, float]] = None
+    vel_yx: Tuple[float, float] = (0.0, 0.0)
     cur_token_indices: List[int] = field(default_factory=list)
     best_view_score: float = -1e9
     last_view_refresh_seg: int = -1
@@ -175,6 +179,8 @@ class EntityBank:
         self._probe_maps: Dict[int, torch.Tensor] = {}
         self._all_probe_maps: Dict[int, torch.Tensor] = {}
         self._noise_ca_maps: Dict[int, torch.Tensor] = {}
+        self._reanchor_ca_maps: Dict[int, torch.Tensor] = {}
+        self._reanchor_version: int = 0
 
         # Looped ConvNeXt-GRN Spatial Readiness state
         self.last_ca_block_mean: Optional[torch.Tensor] = None       # [F, 1560, L_valid]
@@ -220,6 +226,7 @@ class EntityBank:
             "region_mask_active_calls": 0,
             "lse_split_attn_calls": 0,
             "continuous_switch_attn_calls": 0,
+            "zero_lag_t750_reanchor_calls": 0,
             "multiview_cross_seg_captures": 0,
             "looped_readiness_switches": [],
             "segments": [],
@@ -473,6 +480,7 @@ class EntityBank:
         self._probe_maps = {}
         self._all_probe_maps = {}
         self._noise_ca_maps = {}
+        self._reanchor_ca_maps = {}
         self._cached_ent_log_bias = None
 
         spans = extract_noun_chunks(cleaned, self.cfg.boilerplate_nouns)
@@ -484,6 +492,10 @@ class EntityBank:
             rec.best_view_score = -1e9
             rec.pending_view_capture = False
             rec._pending_view_target = None
+            rec.contour_map_frames = None
+            if self.current_switch_mode == "camera_cut":
+                rec.prev_centroid = None
+                rec.vel_yx = (0.0, 0.0)
             matched_toks: List[int] = []
             for sp in spans:
                 if is_same_entity_span(sp.text, sp.head, rec.name, rec.head, dedup_by_full_name=self.cfg.dedup_by_full_name):
@@ -585,6 +597,120 @@ class EntityBank:
             return
         self._probe_maps[block_idx] = ca_cpu
         self.telemetry["probe_blocks_recorded"] = int(self.telemetry["probe_blocks_recorded"]) + 1
+
+    def should_tap_reanchor_cross_attn(self) -> bool:
+        """Return True on the free-motion step right before entity injection (e.g. `t = 750`, `step_idx == 1`)."""
+        target_step = int(self.cfg.entity_inject_from_step) - 1
+        return (
+            self.cfg.enable_zero_lag_t750_reanchor
+            and self.cfg.auto_2d_reanchor
+            and target_step >= 0
+            and self.current_step_idx == target_step
+            and (not self.capture_clean_pass)
+            and (not self.in_recache_pass)
+            and (not self.cfg.empty_bank_control)
+            and bool(self.active_ids)
+        )
+
+    def record_reanchor_cross_attn(self, block_idx: int, centered_attn: torch.Tensor) -> None:
+        """Record per-frame cross-attention maps at `t = 750` for zero-lag physical-corridor re-anchoring."""
+        if not self.should_tap_reanchor_cross_attn():
+            return
+        self._reanchor_ca_maps[block_idx] = centered_attn[0].detach().float().cpu()
+
+    def finalize_zero_lag_reanchor(self, num_frames: int) -> None:
+        """Update per-frame entity contours & zero-lag `target_box` from live `t = 750` CA BEFORE `t = 500` injection.
+
+        Combines live same-block per-frame cross-attention with each entity's velocity-predicted physical
+        corridor (`0.15 + 0.85 * P_phys`): allows unrestricted physical motion across/outside the old box
+        while suppressing disconnected teleport/duplicate ghost peaks via Looped-GRN competition.
+        """
+        if not self._reanchor_ca_maps or not self.active_ids:
+            self._reanchor_ca_maps.clear()
+            return
+        fs = self.cfg.frame_seqlen
+        stacked = torch.stack(list(self._reanchor_ca_maps.values()), dim=0).mean(dim=0)
+        self._reanchor_ca_maps.clear()
+        if stacked.shape[0] != num_frames * fs:
+            return
+
+        ca_f = stacked.view(num_frames, fs, -1)
+        l_all = ca_f.shape[2]
+        k_score = min(self.cfg.m_min, fs)
+        m_max_cap = min(self.cfg.m_max, fs)
+        updated_any = False
+
+        for eid in self.active_ids:
+            rec = self.entities.get(eid)
+            if rec is None or rec.manual_target_box or not rec.cur_token_indices:
+                continue
+            valid_toks = [t for t in rec.cur_token_indices if 0 <= t < l_all]
+            if not valid_toks:
+                continue
+            idx_e = torch.tensor(valid_toks, dtype=torch.long)
+            other_e = torch.ones(l_all, dtype=torch.bool)
+            other_e[idx_e] = False
+            pos_e = ca_f[:, :, idx_e].mean(dim=-1)
+            neg_e = ca_f[:, :, other_e].max(dim=-1).values if other_e.any() else torch.zeros_like(pos_e)
+            scores_e = pos_e - self.cfg.mu_contrast * neg_e  # [F, fs]
+
+            if rec.contour_map is not None and rec.contour_map.numel() == fs:
+                phys_corr = build_physical_corridor_2d(
+                    rec.contour_map,
+                    rec.vel_yx,
+                    grid_h=self.cfg.grid_h,
+                    grid_w=self.cfg.grid_w,
+                    max_shift=6.0,
+                )
+                gate = 0.15 + 0.85 * phys_corr
+            else:
+                gate = torch.ones(fs, dtype=torch.float32)
+
+            cm_frames: List[torch.Tensor] = []
+            for f_i in range(num_frames):
+                seed_f = F.relu(scores_e[f_i]) * gate
+                if self.cfg.use_looped_readiness:
+                    cm_f = looped_grn_propagate(
+                        seed_f,
+                        num_passes=3,
+                        patch_features=self.last_patch_features,
+                        grid_h=self.cfg.grid_h,
+                        grid_w=self.cfg.grid_w,
+                    ).detach().float().cpu().clamp(0.0, 1.0)
+                else:
+                    cm_f = normalize_map_01(seed_f.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(fs).cpu()
+                cm_frames.append(cm_f)
+
+            cm_stack = torch.stack(cm_frames, dim=0)  # [F, fs]
+            rec.contour_map_frames = cm_stack
+            rec.contour_map = cm_frames[-1]
+
+            # Zero-lag box from current block's live per-frame trajectory (no 0.5-EMA backward drag)
+            cm_mean = cm_stack.mean(dim=0)
+            mu_c = float(cm_mean.mean().item())
+            sig_c = float(cm_mean.std().item())
+            above_c = int((cm_mean > (mu_c + self.cfg.kappa_mask * sig_c)).sum().item())
+            m_e = max(k_score, min(m_max_cap, above_c))
+            _, top_idx = torch.topk(cm_mean, k=m_e, dim=-1)
+            rec.target_box = compute_spatial_box(
+                top_idx.to(torch.int16).cpu(), self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10
+            )
+
+            # Update per-entity physical centroid & smoothed 2D velocity for the next block's corridor
+            cy, cx = compute_soft_centroid_2d(cm_frames[-1], self.cfg.grid_h, self.cfg.grid_w)
+            if rec.prev_centroid is not None:
+                raw_vy = cy - rec.prev_centroid[0]
+                raw_vx = cx - rec.prev_centroid[1]
+                rec.vel_yx = (0.5 * rec.vel_yx[0] + 0.5 * raw_vy, 0.5 * rec.vel_yx[1] + 0.5 * raw_vx)
+            rec.prev_centroid = (cy, cx)
+            updated_any = True
+
+        if updated_any:
+            self._reanchor_version += 1
+            self._cached_ent_log_bias = None
+            self.telemetry["zero_lag_t750_reanchor_calls"] = (
+                int(self.telemetry.get("zero_lag_t750_reanchor_calls", 0)) + 1
+            )
 
     def should_tap_noise_cross_attn(self) -> bool:
         """Return True at noise step `t = 1000` (`step_idx == 0`) on post-switch readiness blocks."""
@@ -722,9 +848,12 @@ class EntityBank:
     def finish_block(self) -> None:
         """Advance block-level Looped Spatial Readiness state after the clean `t = 0` commit pass."""
         self._noise_ca_maps.clear()
+        self._reanchor_ca_maps.clear()
         self._cached_conflict_maps.clear()
         self._cached_evict_masks.clear()
         self._cached_ent_log_bias = None
+        for rec in self.entities.values():
+            rec.contour_map_frames = None
         if self.readiness_blocks_remaining > 0:
             self.readiness_blocks_remaining -= 1
 
@@ -786,6 +915,7 @@ class EntityBank:
 
                 sel_e = cur_map_e
                 cm_e_cpu: Optional[torch.Tensor] = None
+                has_live_t750 = bool(self.cfg.enable_zero_lag_t750_reanchor and rec.contour_map_frames is not None)
                 if self.cfg.use_looped_readiness:
                     cm_e = looped_grn_propagate(
                         F.relu(cur_map_e),
@@ -796,15 +926,18 @@ class EntityBank:
                     ).to(device=cur_map_e.device, dtype=cur_map_e.dtype)
                     sel_e = (cur_map_e - mu_e) / (sig_e + 1e-6) + (cm_e - cm_e.mean()) / (cm_e.std() + 1e-6)
                     cm_e_cpu = cm_e.detach().float().cpu().clamp(0.0, 1.0)
-                    if rec.contour_map is None or rec.contour_map.numel() != fs:
-                        rec.contour_map = cm_e_cpu
-                    else:
-                        rec.contour_map = (0.5 * rec.contour_map + 0.5 * cm_e_cpu).clamp(0.0, 1.0)
-                    self._cached_ent_log_bias = None
+                    if not has_live_t750:
+                        if rec.contour_map is None or rec.contour_map.numel() != fs:
+                            rec.contour_map = cm_e_cpu
+                        else:
+                            rec.contour_map = (0.5 * rec.contour_map + 0.5 * cm_e_cpu).clamp(0.0, 1.0)
+                        if rec.prev_centroid is None:
+                            rec.prev_centroid = compute_soft_centroid_2d(cm_e_cpu, self.cfg.grid_h, self.cfg.grid_w)
+                        self._cached_ent_log_bias = None
                 _, top_idx_e = torch.topk(sel_e, k=m_e, dim=-1)
                 top_idx_i16 = top_idx_e.to(torch.int16).cpu()
 
-                if self.cfg.auto_2d_reanchor and (not rec.manual_target_box):
+                if self.cfg.auto_2d_reanchor and (not rec.manual_target_box) and (not has_live_t750):
                     # Quantile-trimmed box prevents 1-2 noisy outlier patches from exploding centroid/box
                     new_box = compute_spatial_box(top_idx_i16, self.cfg.grid_h, self.cfg.grid_w, trim_q=0.10)
                     if rec.target_box is None:
@@ -1528,17 +1661,27 @@ class EntityBank:
     ) -> torch.Tensor:
         """Return chunk-cached `[1, 1, gen_frame*fs, n_ent]` soft contour ownership log-bias (built once per chunk)."""
         slice_eids = tuple(self._last_active_slice_eids[: len(ent_slices)])
-        cache_key = (int(gen_frame), int(n_ent), tuple(ent_slices), slice_eids, str(device))
+        cache_key = (int(gen_frame), int(n_ent), tuple(ent_slices), slice_eids, int(self._reanchor_version), str(device))
         if self._cached_ent_log_bias is not None and self._cached_ent_log_bias[0] == cache_key:
             return self._cached_ent_log_bias[1]
 
+        fs = self.cfg.frame_seqlen
         ent_contour_slices: List[
             Tuple[int, int, Optional[torch.Tensor], Optional[Tuple[int, int, int, int]]]
         ] = []
         for idx, (s0, s1, box) in enumerate(ent_slices):
             eid = slice_eids[idx] if idx < len(slice_eids) else None
             rec = self.entities.get(eid) if eid is not None else None
-            c_map = None if (rec is None or rec.manual_target_box) else rec.contour_map
+            if rec is None or rec.manual_target_box:
+                c_map = None
+            elif (
+                rec.contour_map_frames is not None
+                and rec.contour_map_frames.ndim == 2
+                and tuple(rec.contour_map_frames.shape) == (gen_frame, fs)
+            ):
+                c_map = rec.contour_map_frames
+            else:
+                c_map = rec.contour_map
             ent_contour_slices.append((s0, s1, c_map, box))
 
         log_bias = build_soft_contour_ent_log_bias(

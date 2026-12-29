@@ -215,6 +215,8 @@ class InteractiveCausalInferencePipeline(CausalInferencePipeline):
                             crossattn_cache=self.crossattn_cache,
                             current_start=current_start_frame * self.frame_seq_length,
                         )
+                        if bank is not None and bank.should_tap_reanchor_cross_attn():
+                            bank.finalize_zero_lag_reanchor(cur_num_frames)
                         if bank is not None and bank.probe_active:
                             bank.finalize_block_probe(cur_num_frames, block_start_frame=current_start_frame)
                             bank.probe_active = False

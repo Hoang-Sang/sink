@@ -276,12 +276,13 @@ def build_soft_contour_ent_log_bias(
 ) -> torch.Tensor:
     """Build parameter-free entity-only soft contour ownership log-bias `[1, 1, gen_frame * fs, n_ent]`.
 
-    Each active entity slice `(s0, s1, contour_1f, fallback_box)` contributes a continuous `[fs]`
-    confidence map `c_e(p) in [0, 1]` (directly from Looped-GRN cross-attention, or a box indicator
-    when an explicit manual `shot_plan` box is supplied). Background residual is
-    `c_bg(p) = max(0, 1 - max_e c_e(p))`, giving exclusive normalized ownership:
-        `w_e(p) = c_e(p) / (c_bg(p) + sum_{e'} c_{e'}(p) + 1e-6)`
-    and additive log-weight `log(clamp(w_e(p), min=eps))`.
+    Each active entity slice `(s0, s1, contour_map, fallback_box)` contributes either a per-frame
+    `[gen_frame, fs]` or single-frame `[fs]` continuous confidence map `c_e(f, p) in [0, 1]`
+    (directly from zero-lag Looped-GRN cross-attention, or a box indicator when an explicit manual
+    `shot_plan` box is supplied). Background residual is `c_bg(f, p) = max(0, 1 - max_e c_e(f, p))`,
+    giving exclusive normalized ownership per frame:
+        `w_e(f, p) = c_e(f, p) / (c_bg(f, p) + sum_{e'} c_{e'}(f, p) + 1e-6)`
+    and additive log-weight `log(clamp(w_e(f, p), min=eps))`.
     Zero dilation knobs, zero bounding-box leak, and ~30x smaller than a full-KV attention mask.
     """
     fs = grid_h * grid_w
@@ -298,30 +299,32 @@ def build_soft_contour_ent_log_bias(
     for s0, s1, c_map, box in ent_contour_slices:
         if s1 <= s0:
             continue
-        if c_map is not None and int(c_map.numel()) == fs:
+        if c_map is not None and c_map.ndim == 2 and tuple(c_map.shape) == (gen_frame, fs):
             cm = c_map.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+            any_spatial = True
+        elif c_map is not None and int(c_map.numel()) == fs:
+            cm = c_map.to(device=device, dtype=torch.float32).clamp(0.0, 1.0).reshape(1, fs).expand(gen_frame, fs)
             any_spatial = True
         elif box is not None:
             y1, x1, y2, x2 = box
             inside = (qh >= int(y1)) & (qh <= int(y2)) & (qw >= int(x1)) & (qw <= int(x2))
-            cm = inside.float()
+            cm = inside.float().reshape(1, fs).expand(gen_frame, fs)
             any_spatial = True
         else:
-            cm = torch.ones((fs,), dtype=torch.float32, device=device)
+            cm = torch.ones((gen_frame, fs), dtype=torch.float32, device=device)
         ent_maps.append((s0, s1, cm))
 
     if not any_spatial or not ent_maps:
         return torch.zeros((1, 1, l_q, n_ent), dtype=torch.float32, device=device)
 
-    stacked = torch.stack([m for _, _, m in ent_maps], dim=0)  # [K, fs]
-    max_ent = stacked.amax(dim=0)                              # [fs]
-    c_bg = (1.0 - max_ent).clamp_min(0.0)                      # [fs]
-    denom = (c_bg + stacked.sum(dim=0)).clamp_min(1e-6)        # [fs]
+    stacked = torch.stack([m for _, _, m in ent_maps], dim=0)  # [K, gen_frame, fs]
+    max_ent = stacked.amax(dim=0)                              # [gen_frame, fs]
+    c_bg = (1.0 - max_ent).clamp_min(0.0)                      # [gen_frame, fs]
+    denom = (c_bg + stacked.sum(dim=0)).clamp_min(1e-6)        # [gen_frame, fs]
 
-    log_bias_1f = torch.zeros((fs, n_ent), dtype=torch.float32, device=device)
-    for idx, (s0, s1, cm) in enumerate(ent_maps):
+    log_bias_f = torch.zeros((gen_frame, fs, n_ent), dtype=torch.float32, device=device)
+    for s0, s1, cm in ent_maps:
         w_e = (cm / denom).clamp(min=eps, max=1.0)
-        log_bias_1f[:, s0:s1] = torch.log(w_e).unsqueeze(-1)
+        log_bias_f[:, :, s0:s1] = torch.log(w_e).unsqueeze(-1)
 
-    full = log_bias_1f.unsqueeze(0).expand(gen_frame, fs, n_ent).reshape(1, 1, l_q, n_ent).contiguous()
-    return full
+    return log_bias_f.reshape(1, 1, l_q, n_ent).contiguous()

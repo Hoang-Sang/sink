@@ -85,7 +85,8 @@ def _probe_cross_attn_tokens(cross_attn, block_idx: int, x, context, crossattn_c
     """Lightweight side-probe tapping cross-attention maps on `probe_layers` for EntityBank / Looped Readiness."""
     need_probe = entity_bank.probe_active
     need_noise_tap = entity_bank.should_tap_noise_cross_attn()
-    if not (need_probe or need_noise_tap):
+    need_reanchor_tap = entity_bank.should_tap_reanchor_cross_attn()
+    if not (need_probe or need_noise_tap or need_reanchor_tap):
         return
     if block_idx not in entity_bank.cfg.probe_layers or entity_bank.current_valid_len <= 0:
         return
@@ -118,6 +119,8 @@ def _probe_cross_attn_tokens(cross_attn, block_idx: int, x, context, crossattn_c
         entity_bank.record_cross_attn(block_idx, centered)
     if need_noise_tap:
         entity_bank.record_noise_level_cross_attn(block_idx, centered)
+    if need_reanchor_tap:
+        entity_bank.record_reanchor_cross_attn(block_idx, centered)
 
 
 class CausalWanSelfAttention(nn.Module):

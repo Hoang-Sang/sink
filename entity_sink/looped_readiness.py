@@ -142,6 +142,31 @@ def advect_map_2d(
     return normalize_map_01(combined).reshape(grid_h * grid_w)
 
 
+def build_physical_corridor_2d(
+    prev_map_1f: torch.Tensor,
+    vel_yx: Tuple[float, float],
+    grid_h: int = 30,
+    grid_w: int = 52,
+    max_shift: float = 6.0,
+) -> torch.Tensor:
+    """Build a parameter-free physical reach corridor `[H*W]` in `[0, 1]` from prior contour + 2D velocity.
+
+    Expands the velocity-advected object footprint with two wide Gaussian diffusion passes so smooth
+    continuous motion outside the previous bounding box stays 100% unrestricted while disconnected
+    teleport/duplicate ghost peaks far from the physical trajectory are attenuated.
+    """
+    fs = grid_h * grid_w
+    adv = advect_map_2d(prev_map_1f, vel_yx, grid_h=grid_h, grid_w=grid_w, max_shift=max_shift)
+    if float(adv.max().item()) <= 1e-6:
+        return torch.ones(fs, device=adv.device, dtype=torch.float32)
+    z = adv.reshape(1, 1, grid_h, grid_w)
+    g_wide = _gaussian_kernel_7x7(z.device, z.dtype, sigma=2.5)
+    for _ in range(2):
+        z = F.conv2d(F.pad(z, (3, 3, 3, 3), mode="replicate"), g_wide)
+    z = torch.maximum(adv.reshape(1, 1, grid_h, grid_w), normalize_map_01(z))
+    return normalize_map_01(z).reshape(fs)
+
+
 def compute_prompt_diff_weights(
     prev_embeds: torch.Tensor,
     cur_embeds: torch.Tensor,

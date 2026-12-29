@@ -649,6 +649,132 @@ class TestUnifiedPipeline(unittest.TestCase):
         self.assertTrue(any("child" in n for n in active_names_2))
         self.assertLessEqual(len(bank.active_ids), 3)
 
+    def test_zero_lag_t750_physical_corridor_and_per_frame_lse(self) -> None:
+        """Verify zero-lag t=750 per-frame tracking, physical-corridor ghost suppression, cut recovery, and Split-LSE."""
+        import torch.nn.functional as F
+        from entity_sink.entity_bank import EntityRecord
+        from entity_sink.looped_readiness import build_physical_corridor_2d, compute_soft_centroid_2d
+        from entity_sink.rope_ragged import build_soft_contour_ent_log_bias
+        from wan.modules.attention import split_lse_attention
+
+        gh, gw = 12, 20
+        fs = gh * gw
+        cfg = EntitySinkConfig.looped_readiness_default(
+            c_max=6 * fs,
+            frame_seqlen=fs,
+            grid_h=gh,
+            grid_w=gw,
+            sink_frames=1,
+            local_attn_size=6,
+            rope_max_frames=16,
+            b_ent=24,
+            m_min=4,
+            m_max=16,
+            probe_layers=(0,),
+            entity_inject_from_step=2,
+        )
+        self.assertTrue(cfg.enable_zero_lag_t750_reanchor)
+        bank = EntityBank(cfg, num_blocks=1)
+        bank.reset()
+
+        # Seed an active entity initially located around (y=6, x=4) with rightward velocity +3 px/block
+        prior_2d = torch.zeros(gh, gw)
+        prior_2d[5:8, 3:6] = 1.0
+        s_init = torch.nonzero(prior_2d.reshape(-1) > 0, as_tuple=False).squeeze(-1).to(torch.int16)
+        rec = EntityRecord(
+            entity_id=1,
+            name="running dog",
+            head="dog",
+            birth_segment=0,
+            token_embeds=torch.ones(2, 8),
+            spatial_idx=s_init,
+            k_blocks={0: torch.randn(1, s_init.numel(), 2, 16)},
+            v_blocks={0: torch.randn(1, s_init.numel(), 2, 16)},
+            last_active_segment=0,
+            status="active",
+            quota=int(s_init.numel()),
+            contour_map=prior_2d.reshape(-1),
+            prev_centroid=(6.0, 4.0),
+            vel_yx=(0.0, 3.0),
+            cur_token_indices=[0, 1],
+        )
+        bank.entities[1] = rec
+        bank.active_ids = [1]
+        bank.current_valid_len = 4
+
+        # 1. Step 1 (t=750) should tap; Step 0 (t=1000) and Step 2 (t=500) should NOT
+        bank.current_step_idx = 0
+        self.assertFalse(bank.should_tap_reanchor_cross_attn())
+        bank.current_step_idx = 1
+        self.assertTrue(bank.should_tap_reanchor_cross_attn())
+        bank.current_step_idx = 2
+        self.assertFalse(bank.should_tap_reanchor_cross_attn())
+
+        # 2. Simulate 3-frame block where entity moves smoothly x=7 -> x=9 -> x=11 PLUS a weak far ghost at x=18
+        bank.current_step_idx = 1
+        ca_3f = torch.zeros(3, gh, gw, 4)
+        for fi, cx_t in enumerate([7, 9, 11]):
+            ca_3f[fi, 5:8, cx_t - 1 : cx_t + 2, 0:2] = 1.0
+            ca_3f[fi, 1:3, 17:19, 0:2] = 0.25  # Weak non-physical duplicate ghost far from corridor
+        bank.record_reanchor_cross_attn(0, ca_3f.reshape(1, 3 * fs, 4))
+        bank.finalize_zero_lag_reanchor(num_frames=3)
+
+        self.assertEqual(int(bank.telemetry["zero_lag_t750_reanchor_calls"]), 1)
+        self.assertIsNotNone(rec.contour_map_frames)
+        self.assertEqual(tuple(rec.contour_map_frames.shape), (3, fs))
+
+        # Per-frame centroids must advance monotonically rightward (zero 1-block lag!)
+        cxs = [compute_soft_centroid_2d(rec.contour_map_frames[fi], gh, gw)[1] for fi in range(3)]
+        self.assertGreater(cxs[0], 6.0)
+        self.assertGreater(cxs[1], cxs[0] + 1.0)
+        self.assertGreater(cxs[2], cxs[1] + 1.0)
+        # Disconnected far ghost peak must be suppressed (< 0.10)
+        ghost_peak = float(rec.contour_map_frames[:, 1 * gw + 18].max().item())
+        self.assertLess(ghost_peak, 0.10)
+        # Zero-lag target_box must already track the moved entity (x1 >= 7, NOT pulled back to x=4!)
+        self.assertGreaterEqual(rec.target_box[1], 7)
+
+        # 3. Verify per-frame [3, fs] log-bias in Split-LSE matches dense SDPA reference exactly
+        bank.current_step_idx = 2
+        packed = bank.get_active_entity_kv_with_layout(0, torch.device("cpu"), torch.float32)
+        self.assertIsNotNone(packed)
+        k_ent, v_ent, _, _, ent_slices = packed
+        log_bias = bank.get_cached_ent_log_bias(3, k_ent.shape[1], ent_slices, torch.device("cpu"))
+        self.assertEqual(tuple(log_bias.shape), (1, 1, 3 * fs, k_ent.shape[1]))
+        # Frame 0 vs Frame 2 bias must genuinely differ because the contour tracked motion per-frame!
+        self.assertGreater(float((log_bias[0, 0, :fs] - log_bias[0, 0, 2 * fs :]).abs().max().item()), 1.0)
+
+        torch.manual_seed(99)
+        q_t = torch.randn(1, 3 * fs, 2, 16)
+        k_b = torch.randn(1, 2 * fs, 2, 16)
+        v_b = torch.randn(1, 2 * fs, 2, 16)
+        out_split = split_lse_attention(q_t, k_b, v_b, k_ent, v_ent, ent_log_bias=log_bias, tile_q=fs)
+        full_bias = torch.cat([torch.zeros(1, 1, 3 * fs, 2 * fs), log_bias], dim=-1)
+        out_ref = F.scaled_dot_product_attention(
+            q_t.transpose(1, 2),
+            torch.cat([k_b, k_ent], dim=1).transpose(1, 2),
+            torch.cat([v_b, v_ent], dim=1).transpose(1, 2),
+            attn_mask=full_bias,
+        ).transpose(1, 2)
+        self.assertLess(float((out_split - out_ref).abs().max().item()), 1e-5)
+
+        # 4. Verify hard-cut / sudden reappearance recovery: zero energy at old spot, strong at far corner (1, 18)
+        bank.finish_block()
+        self.assertIsNone(rec.contour_map_frames)
+        bank.current_step_idx = 1
+        ca_cut = torch.zeros(3, gh, gw, 4)
+        ca_cut[:, 1:4, 16:19, 0:2] = 1.0
+        bank.record_reanchor_cross_attn(0, ca_cut.reshape(1, 3 * fs, 4))
+        bank.finalize_zero_lag_reanchor(num_frames=3)
+        cut_cy, cut_cx = compute_soft_centroid_2d(rec.contour_map, gh, gw)
+        self.assertGreater(cut_cx, 15.5)
+        self.assertLess(cut_cy, 4.0)
+
+        # 5. Verify physical corridor helper directly
+        corr = build_physical_corridor_2d(prior_2d.reshape(-1), (0.0, 4.0), grid_h=gh, grid_w=gw)
+        self.assertGreater(float(corr[6 * gw + 8].item()), 0.5)
+        self.assertLess(float(corr[0 * gw + 19].item()), 0.05)
+
     def test_block_schedule_validation(self) -> None:
         self.assertEqual(build_block_schedule(9, 3, independent_first_frame=False), [3, 3, 3])
         self.assertEqual(build_block_schedule(7, 3, independent_first_frame=True), [1, 3, 3])
