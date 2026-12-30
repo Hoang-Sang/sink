@@ -996,6 +996,71 @@ class TestUnifiedPipeline(unittest.TestCase):
         self.assertEqual(int(pipe_ll.last_telemetry.get("bridge_preserved_recaches", 0)), 1)
         self.assertLessEqual(int(pipe_ll.last_telemetry["max_active_kv_tokens"]), 4 * fs)
 
+    def test_bridge_cut_v4_preset_flush_and_peak_normalized_contour(self) -> None:
+        """Verify v4 bridge_cut_default: Bridge-1 switch flush + peak-normalized foreground contour (0-penalty core) on SF & LL."""
+        from entity_sink.rope_ragged import build_soft_contour_ent_log_bias
+
+        # 0. Older presets v1, v2, v3 MUST remain strictly unchanged
+        v1 = EntitySinkConfig.looped_readiness_default()
+        v2 = EntitySinkConfig.zero_lag_corridor_default()
+        v3 = EntitySinkConfig.smooth_perspective_default()
+        v4 = EntitySinkConfig.bridge_cut_default()
+        self.assertFalse(v1.peak_normalize_contour)
+        self.assertFalse(v2.peak_normalize_contour)
+        self.assertFalse(v3.peak_normalize_contour)
+        self.assertFalse(v3.force_camera_cut_on_switch)
+        self.assertTrue(v4.force_camera_cut_on_switch)
+        self.assertEqual(v4.switch_bridge_frames, 1)
+        self.assertTrue(v4.peak_normalize_contour)
+        self.assertTrue(v4.use_isotropic_scale_rope)
+        self.assertTrue(v4.filter_static_backdrop_entities)
+        self.assertTrue(v4.clean_anchored_t750_reanchor)
+        self.assertFalse(v4.readiness_mask_sink_t1000)
+
+        # 1. Peak-normalized soft contour gives exact 0.0 log-bias at entity peak even when raw attention max is 0.35
+        fs = 16
+        c_raw = torch.zeros(2, fs)
+        c_raw[:, 5] = 0.35   # Character core peak (weak raw cross-attention)
+        c_raw[:, 6] = 0.175  # Half-strength edge
+        lb_raw = build_soft_contour_ent_log_bias(2, 4, [(0, 4, c_raw, None)], grid_h=4, grid_w=4, peak_normalize=False)
+        lb_peak = build_soft_contour_ent_log_bias(2, 4, [(0, 4, c_raw, None)], grid_h=4, grid_w=4, peak_normalize=True)
+        # Without peak_normalize, core is penalized by log(0.35) ~= -1.05; WITH peak_normalize, core is exact 0.0!
+        self.assertLess(float(lb_raw[0, 0, 5, 0].item()), -0.9)
+        self.assertAlmostEqual(float(lb_peak[0, 0, 5, 0].item()), 0.0, places=5)
+        # Background pixels remain suppressed (log(eps) ~= -9.21)
+        self.assertLess(float(lb_peak[0, 0, 0, 0].item()), -8.0)
+
+        # 2. End-to-end Self-Forcing & LongLive under v4 bridge_cut_default: flushes stale frames & preserves 1 bridge frame!
+        for bb, sink_sz, loc_sz, rope_m, recache in [
+            ("selfforcing", 1, 6, "relativistic", False),
+            ("longlive", 1, 4, "native_absolute", True),
+        ]:
+            args = _make_args(backbone=bb, sink_size=sink_sz, local_attn_size=loc_sz, recache=recache)
+            gen = _TinyGeneratorWrapper(sink_size=sink_sz, local_attn_size=loc_sz, frame_seqlen=fs)
+            pipe = InteractiveCausalInferencePipeline(
+                args, device=torch.device("cpu"), generator=gen, text_encoder=_TinyTextEncoder(), vae=_TinyVAE()
+            )
+            es_v4 = EntitySinkConfig.bridge_cut_default(
+                c_max=loc_sz * fs, frame_seqlen=fs, grid_h=4, grid_w=4, sink_frames=sink_sz, local_attn_size=loc_sz,
+                rope_max_frames=16, rope_mode=rope_m, b_ent=8, m_min=2, m_max=8, probe_layers=(0, 1),
+            )
+            torch.manual_seed(123)
+            vid, _ = pipe.inference_interactive(
+                noise=torch.randn(1, 10, 4, 8, 8),
+                text_prompts_list=[
+                    ["A young wizard waves a wooden wand."],
+                    ["The young wizard smiles as a green dragon flies in."],
+                ],
+                switch_frame_indices=[4],
+                entity_cfg=es_v4,
+                return_latents=True,
+            )
+            self.assertTrue(torch.isfinite(vid).all())
+            tel = pipe.last_telemetry
+            self.assertEqual(int(tel["bridge_cut_flushes"]), 1)
+            self.assertLessEqual(int(tel["max_active_kv_tokens"]), loc_sz * fs)
+            self.assertEqual(int(tel["max_dormant_tokens"]), 0)
+
     def test_block_schedule_validation(self) -> None:
         self.assertEqual(build_block_schedule(9, 3, independent_first_frame=False), [3, 3, 3])
         self.assertEqual(build_block_schedule(7, 3, independent_first_frame=True), [1, 3, 3])

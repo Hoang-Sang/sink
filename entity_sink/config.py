@@ -87,6 +87,7 @@ class EntitySinkConfig:
     scale_switch_attenuation_by_rho: bool = False    # True => scale switch logit bias by orthogonal prompt energy sin^2(theta) * (t/T)^2 * (1-exp(-dt/2))
     preserve_bridge_on_recache: bool = False         # True => preserve exact pre-switch bridge frame (tk-1) K_raw/V across _recache_after_switch
     use_isotropic_scale_rope: bool = False           # True => uniform-scale isotropic similarity RoPE remap (far=small, near=big, zero aspect distortion)
+    peak_normalize_contour: bool = False             # True => normalize each entity's per-frame contour map by its peak so core patches get 0-penalty attention
     filter_static_backdrop_entities: bool = False    # True => pure visual Sink-Novelty static-backdrop gate (skips Frame-0 static scenery redundant with K_sink)
     static_sink_novelty_thresh: float = 0.15         # Vocabulary-free visual threshold: V cosine change vs Frame-0 below this => static backdrop
     max_active_entities: int = 3               # Matches the 3 dedicated entity RoPE slots [S, S+1, S+2] (zero slot collisions)
@@ -215,6 +216,25 @@ class EntitySinkConfig:
         return cls.looped_readiness_default(**defaults)
 
     @classmethod
+    def bridge_cut_default(cls, **overrides) -> "EntitySinkConfig":
+        """Preset v4 (Bridge-1 Switch Flush + Peak-Normalized Entity Contour + v3 Perspective/Backdrop):
+        1. Flushes stale older local frames at prompt switches while strictly preserving 1 newest bridge frame
+           (`force_camera_cut_on_switch=True`, `switch_bridge_frames=1`), eliminating `f_switch` ghost/blur
+           jumps while giving `K_sink + K_entity` strong attention share to prevent 60s drift/hallucination.
+        2. Peak-normalizes each entity's per-frame contour map (`peak_normalize_contour=True`) so the
+           character core receives full unattenuated attention (`log(1.0) = 0.0`) while suppressing BG leak.
+        3. Inherits v3's isotropic similarity 3D-RoPE, pure-visual Sink-Novelty backdrop gate, and
+           clean-anchored fast 4-layer `t=750` tracking.
+        """
+        defaults = dict(
+            force_camera_cut_on_switch=True,
+            switch_bridge_frames=1,
+            peak_normalize_contour=True,
+        )
+        defaults.update(overrides)
+        return cls.smooth_perspective_default(**defaults)
+
+    @classmethod
     def from_dict(cls, cfg_dict: dict | None = None, preset: str | None = None, **overrides) -> "EntitySinkConfig":
         """Construct an EntitySinkConfig from a YAML mapping and optional preset name."""
         merged = dict(cfg_dict or {})
@@ -229,7 +249,9 @@ class EntitySinkConfig:
             merged["backdrop_surface_nouns"] = tuple(str(x) for x in merged["backdrop_surface_nouns"])
         merged.update(overrides)
         preset_name = preset or (cfg_dict or {}).get("preset")
-        if preset_name == "smooth_perspective":
+        if preset_name == "bridge_cut":
+            obj = cls.bridge_cut_default(**merged)
+        elif preset_name == "smooth_perspective":
             obj = cls.smooth_perspective_default(**merged)
         elif preset_name == "zero_lag_corridor":
             obj = cls.zero_lag_corridor_default(**merged)

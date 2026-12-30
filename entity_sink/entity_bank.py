@@ -231,6 +231,7 @@ class EntityBank:
             "continuous_switch_attn_calls": 0,
             "zero_lag_t750_reanchor_calls": 0,
             "bridge_preserved_recaches": 0,
+            "bridge_cut_flushes": 0,
             "multiview_cross_seg_captures": 0,
             "looped_readiness_switches": [],
             "segments": [],
@@ -1790,6 +1791,7 @@ class EntityBank:
             ent_contour_slices=ent_contour_slices,
             grid_h=self.cfg.grid_h,
             grid_w=self.cfg.grid_w,
+            peak_normalize=bool(self.cfg.peak_normalize_contour),
             device=device,
         )
         self._cached_ent_log_bias = (cache_key, log_bias)

@@ -156,6 +156,9 @@ class InteractiveCausalInferencePipeline(CausalInferencePipeline):
                         )
                         bridge_toks = int(bank.cfg.switch_bridge_frames) * self.frame_seq_length
                         flush_local_kv_cache(self.kv_cache1, keep_tokens=keep_toks, bridge_tokens=bridge_toks)
+                        bank.telemetry["bridge_cut_flushes"] = (
+                            int(bank.telemetry.get("bridge_cut_flushes", 0)) + 1
+                        )
                     elif self.recache_after_switch and (bank is None or not bank.cfg.disable_recache_after_switch):
                         if (
                             int(self.kv_cache1[0]["local_end_index"].item())

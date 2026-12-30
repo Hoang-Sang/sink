@@ -316,6 +316,7 @@ def build_soft_contour_ent_log_bias(
     grid_h: int = 30,
     grid_w: int = 52,
     eps: float = 1e-4,
+    peak_normalize: bool = False,
     device: torch.device | None = None,
 ) -> torch.Tensor:
     """Build parameter-free entity-only soft contour ownership log-bias `[1, 1, gen_frame * fs, n_ent]`.
@@ -345,9 +346,15 @@ def build_soft_contour_ent_log_bias(
             continue
         if c_map is not None and c_map.ndim == 2 and tuple(c_map.shape) == (gen_frame, fs):
             cm = c_map.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+            if peak_normalize:
+                peak = cm.amax(dim=-1, keepdim=True)
+                cm = torch.where(peak > 1e-6, cm / peak.clamp_min(1e-6), cm)
             any_spatial = True
         elif c_map is not None and int(c_map.numel()) == fs:
             cm = c_map.to(device=device, dtype=torch.float32).clamp(0.0, 1.0).reshape(1, fs).expand(gen_frame, fs)
+            if peak_normalize:
+                peak = cm.amax(dim=-1, keepdim=True)
+                cm = torch.where(peak > 1e-6, cm / peak.clamp_min(1e-6), cm)
             any_spatial = True
         elif box is not None:
             y1, x1, y2, x2 = box
