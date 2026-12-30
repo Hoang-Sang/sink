@@ -18,12 +18,21 @@ Modeled after the clean, single-backbone architecture of [MemRoPE](https://githu
 │       ├── interactive_60s.yaml     # Self-Forcing DMD (EMA) interactive 60s
 │       └── single_60s.yaml          # Self-Forcing single-prompt 60s
 ├── entity_sink/                     # Core training-free algorithm (backbone-agnostic)
-│   ├── config.py                    # EntitySinkConfig + presets (spatial, looped_readiness)
+│   ├── config.py                    # EntitySinkConfig + presets (spatial, looped_readiness, smooth_perspective)
 │   ├── entity_bank.py               # Pre-RoPE Entity Bank, routing & active-only state
 │   ├── looped_readiness.py          # Looped ConvNeXt-GRN Spatial Readiness Field
 │   ├── region_guidance.py           # Background preservation mask & shot anchor
-│   ├── rope_ragged.py               # Vectorized ragged 3D-RoPE & region-gated SDPA mask
+│   ├── rope_ragged.py               # Vectorized ragged 3D-RoPE, isotropic similarity scale & SDPA mask
 │   └── text_entities.py             # Noun-chunk extraction, umT5 alignment & coreference
+├── evaluate/                        # Offline metric evaluation suite (VBench/VBenchLong + Interactive/HotSwap/VLM)
+│   ├── common.py                    # Offline checkpoint routing, PyAV shim, progress bar & multi-horizon switch utils
+│   ├── vbench_eval.py               # Official VBench & VBench-Long 7-Dim (+ Overall Consistency) runner
+│   ├── interactive_60s_bench.py     # Multi-prompt interactive suite (5s / 10s / 60s / 180s)
+│   ├── hotswap_locality_and_reentry.py # HotSwap §8.2 Edit Locality + Entity Re-Entry + DreamSim(bg)
+│   ├── evaluate_all.py              # Master multi-model CLI (exports CSV, JSON, Markdown & Excel)
+│   ├── metrics/                     # 13 standalone per-metric offline evaluators
+│   ├── README.md                    # Official paper alignment & CLI guide
+│   └── requirements.txt             # Optional metric evaluator dependencies
 ├── pipeline/                        # Unified inference pipelines for both backbones
 │   ├── causal_inference.py          # Single-prompt streaming pipeline
 │   └── interactive_inference.py     # Multi-segment interactive pipeline + Entity Sink
@@ -35,6 +44,7 @@ Modeled after the clean, single-backbone architecture of [MemRoPE](https://githu
 │   └── run_selfforcing.sh           # One-liner launcher for Self-Forcing
 ├── tests/
 │   ├── test_entity_sink.py          # Unit tests for EntityBank, Ragged RoPE & Looped GRN
+│   ├── test_evaluate_metrics.py     # Unit tests for evaluate/ metric suite & offline checkpoint routing
 │   └── test_unified_pipeline.py     # Unified CausalWanModel + Self-Forcing / LongLive tests
 ├── utils/                           # Clean inference-only utilities
 │   ├── checkpoint.py                # Unified Self-Forcing EMA & LongLive LoRA loader
@@ -113,8 +123,25 @@ Add `--low_memory` on <24 GB GPUs (e.g., T4 / L4) to keep umT5-XXL on CPU via me
 
 ---
 
+## Offline Metric Evaluation (`evaluate/`)
+
+Run official VBench / VBench-Long, interactive prompt-switch continuity (`Boundary_SSIM`, `Boundary_L1_Ratio`, `Transition_Smoothness`), CLIP ViT-L/14 (`CLIP-Align`, `CLIP-Dir`), HotSwap Edit Locality (`Grounding DINO + SAM 2.1`), Entity Re-Entry (`DINOv2`), `ViCLIP`, `LPIPS`, and `Qwen3-VL-8B` Switch Achievement strictly offline:
+
+```bash
+export EVAL_CK_DIR=/path/to/metric_checkpoints
+python evaluate/interactive_60s_bench.py \
+    --video-dir /path/to/generated/videos \
+    --prompts-jsonl prompts/interactive_benchmark.jsonl \
+    --switch-latent 40,80,120,160,200 \
+    --vbench-engine official_vbench_long
+```
+
+See [evaluate/README.md](evaluate/README.md) for all 13 standalone metric scripts and multi-model Excel export (`evaluate/evaluate_all.py`).
+
+---
+
 ## Run Unit Tests (CPU)
 
 ```bash
-python -m unittest discover -s tests -v
+pytest -v
 ```

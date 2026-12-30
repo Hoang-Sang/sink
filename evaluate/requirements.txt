@@ -1,0 +1,21 @@
+# Core evaluation runtime (already installed on most PyTorch GPU environments)
+torch>=2.1.0
+torchvision>=0.16.0
+transformers>=4.45.0
+accelerate>=0.34.0
+av>=12.0.0
+opencv-python-headless>=4.9.0
+scikit-image>=0.22.0
+scipy>=1.11.0
+Pillow>=10.0.0
+openpyxl>=3.1.0
+timm>=0.9.16
+
+# Official VBench & auxiliary metric packages (load weights offline from experiment/ck/)
+openai-clip>=1.0.1
+pyiqa>=0.1.12
+vbench>=0.1.5
+lpips>=0.1.4
+dreamsim>=0.2.1
+# For SAM 2.1 mask refinement in metrics/edit_locality_and_entity_reentry.py & metrics/unintended_change_dreamsim.py:
+# pip install git+https://github.com/facebookresearch/sam2.git
