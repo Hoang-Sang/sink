@@ -18,7 +18,7 @@ Modeled after the clean, single-backbone architecture of [MemRoPE](https://githu
 │       ├── interactive_60s.yaml     # Self-Forcing DMD (EMA) interactive 60s
 │       └── single_60s.yaml          # Self-Forcing single-prompt 60s
 ├── entity_sink/                     # Core training-free algorithm (backbone-agnostic)
-│   ├── config.py                    # EntitySinkConfig + presets (spatial, looped_readiness, smooth_perspective, bridge_cut)
+│   ├── config.py                    # EntitySinkConfig + presets (spatial, looped_readiness, smooth_perspective, bridge_cut, cut_bridge, trust_region_cut)
 │   ├── entity_bank.py               # Pre-RoPE Entity Bank, routing & active-only state
 │   ├── looped_readiness.py          # Looped ConvNeXt-GRN Spatial Readiness Field
 │   ├── region_guidance.py           # Background preservation mask & shot anchor
@@ -120,6 +120,8 @@ python inference.py \
 - `--arm looped_readiness`: Entity Sink + Training-free Looped ConvNeXt-GRN Spatial Readiness Field (active-only)
 - `--arm smooth_perspective`: v3 (`sin²θ` switch ramp + bridge-preserved recache + isotropic scale RoPE + static backdrop filter + clean-anchored `t=750`)
 - `--arm bridge_cut`: v4 (Bridge-1 switch flush + peak-normalized entity contour + isotropic scale RoPE + static backdrop filter + clean-anchored `t=750`)
+- `--arm cut_bridge`: v5 control (clean `sf-cut-100` `601d9cc` core + Bridge-1 switch flush, unmasked FlashAttn, 6 slots + dormant re-entry)
+- `--arm trust_region_cut`: v5 full (`cut_bridge` + zero-parameter Cross-Attention Switch Trust-Region Proximal Projection at `t=1000, 750`)
 
 Add `--low_memory` on <24 GB GPUs (e.g., T4 / L4) to keep umT5-XXL on CPU via meta+mmap loading and enable chunked VAE decoding.
 

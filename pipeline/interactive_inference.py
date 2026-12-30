@@ -14,6 +14,7 @@ import torch
 from entity_sink.config import EntitySinkConfig
 from entity_sink.entity_bank import EntityBank
 from entity_sink.region_guidance import (
+    apply_switch_trust_region_projection,
     background_anchor_statistics,
     background_preservation_mask,
     stabilize_background_appearance,
@@ -251,6 +252,36 @@ class InteractiveCausalInferencePipeline(CausalInferencePipeline):
 
                         if step_idx < len(self.denoising_step_list) - 1:
                             next_t = self.denoising_step_list[step_idx + 1]
+                            if (
+                                bank is not None
+                                and bank.should_apply_switch_trust_region()
+                                and current_start_frame >= 2
+                            ):
+                                tr_mask = bank.consume_switch_preservation_mask(
+                                    cur_num_frames, height, width, noise.device
+                                )
+                                if tr_mask is not None:
+                                    win_start = max(0, current_start_frame - 3)
+                                    prev_win = output[:, win_start:current_start_frame].to(noise.device)
+                                    ref_f = output[:, current_start_frame - 1 : current_start_frame].to(noise.device)
+                                    denoised_pred, tr_stats = apply_switch_trust_region_projection(
+                                        denoised_pred=denoised_pred,
+                                        ref_frame=ref_f,
+                                        prev_frames_window=prev_win,
+                                        preservation_mask=tr_mask,
+                                    )
+                                    bank.telemetry["switch_trust_region_calls"] = (
+                                        int(bank.telemetry.get("switch_trust_region_calls", 0)) + 1
+                                    )
+                                    bank.telemetry["switch_trust_region_events"].append(
+                                        {
+                                            "segment": seg_idx,
+                                            "step_idx": int(step_idx),
+                                            "timestep": int(current_timestep),
+                                            "target_latent_frame": int(current_start_frame),
+                                            **tr_stats,
+                                        }
+                                    )
                             if reference_mask is not None and reference_frame is not None:
                                 denoised_pred = torch.lerp(
                                     denoised_pred.float(), reference_frame.float(), reference_mask

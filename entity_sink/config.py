@@ -3,6 +3,13 @@
 from dataclasses import dataclass, field
 from typing import Tuple
 
+LEGACY_COMPACT_BOILERPLATE_NOUNS: Tuple[str, ...] = (
+    "air", "moment", "background", "foreground", "frame", "scene", "atmosphere",
+    "lighting", "light", "shadow", "shadows", "camera", "shot", "view", "angle",
+    "sound", "silence", "distance", "way", "time", "side", "end", "source",
+    "expression", "gesture", "picture", "tension", "afternoon", "day", "night",
+)
+
 
 @dataclass
 class EntitySinkConfig:
@@ -90,6 +97,8 @@ class EntitySinkConfig:
     peak_normalize_contour: bool = False             # True => normalize each entity's per-frame contour map by its peak so core patches get 0-penalty attention
     filter_static_backdrop_entities: bool = False    # True => pure visual Sink-Novelty static-backdrop gate (skips Frame-0 static scenery redundant with K_sink)
     static_sink_novelty_thresh: float = 0.15         # Vocabulary-free visual threshold: V cosine change vs Frame-0 below this => static backdrop
+    enable_switch_trust_region: bool = False         # True => zero-parameter cross-attn proximal pull-back clamping switch explosion energy on existing content
+    switch_trust_region_steps: Tuple[int, ...] = (0, 1)  # Denoising step indices applying Switch Trust-Region pull-back (t=1000, t=750)
     max_active_entities: int = 3               # Matches the 3 dedicated entity RoPE slots [S, S+1, S+2] (zero slot collisions)
     min_candidate_role_priority: float = 0.55  # Filter low-salience locative/background phrases out of Entity Bank
 
@@ -235,6 +244,47 @@ class EntitySinkConfig:
         return cls.smooth_perspective_default(**defaults)
 
     @classmethod
+    def cut_bridge_default(cls, **overrides) -> "EntitySinkConfig":
+        """Preset v5-control: exact rock-solid `sf-cut-100` (601d9cc) Pre-RoPE Entity Sink core
+        (unmasked FlashAttn, 6 active slots + dormant re-entry, compact boilerplate preserving scene/costume anchors,
+        zero RoPE teleporting / t=750 mask jitter) + ONLY `switch_bridge_frames=1` to eliminate `f_switch` ghost blur.
+        """
+        defaults = dict(
+            force_camera_cut_on_switch=True,
+            switch_bridge_frames=1,
+            max_active_entities=6,
+            min_candidate_role_priority=0.0,
+            boilerplate_nouns=LEGACY_COMPACT_BOILERPLATE_NOUNS,
+            b_dorm=1560,
+            k_max_dormant=4,
+            active_only_no_dormant=False,
+            use_looped_readiness=False,
+            use_continuous_switch_attenuation=False,
+            use_soft_contour_lse_gating=False,
+            auto_2d_reanchor=False,
+            enable_zero_lag_t750_reanchor=False,
+            use_isotropic_scale_rope=False,
+            filter_static_backdrop_entities=False,
+            peak_normalize_contour=False,
+            enable_switch_trust_region=False,
+        )
+        defaults.update(overrides)
+        return cls.spatial_default(**defaults)
+
+    @classmethod
+    def trust_region_cut_default(cls, **overrides) -> "EntitySinkConfig":
+        """Preset v5 (Switch Trust-Region Cut): clean `cut_bridge_default` (`sf-cut-100` core + Bridge-1)
+        + zero-parameter Cross-Attention Switch Trust-Region Proximal Projection at `t=1000, 750` clamping
+        new-prompt explosion energy on existing characters & background while leaving new objects unrestricted.
+        """
+        defaults = dict(
+            enable_switch_trust_region=True,
+            switch_trust_region_steps=(0, 1),
+        )
+        defaults.update(overrides)
+        return cls.cut_bridge_default(**defaults)
+
+    @classmethod
     def from_dict(cls, cfg_dict: dict | None = None, preset: str | None = None, **overrides) -> "EntitySinkConfig":
         """Construct an EntitySinkConfig from a YAML mapping and optional preset name."""
         merged = dict(cfg_dict or {})
@@ -243,13 +293,19 @@ class EntitySinkConfig:
             merged["probe_layers"] = tuple(int(x) for x in merged["probe_layers"])
         if "reanchor_probe_layers" in merged and isinstance(merged["reanchor_probe_layers"], list):
             merged["reanchor_probe_layers"] = tuple(int(x) for x in merged["reanchor_probe_layers"])
+        if "switch_trust_region_steps" in merged and isinstance(merged["switch_trust_region_steps"], list):
+            merged["switch_trust_region_steps"] = tuple(int(x) for x in merged["switch_trust_region_steps"])
         if "boilerplate_nouns" in merged and isinstance(merged["boilerplate_nouns"], list):
             merged["boilerplate_nouns"] = tuple(str(x) for x in merged["boilerplate_nouns"])
         if "backdrop_surface_nouns" in merged and isinstance(merged["backdrop_surface_nouns"], list):
             merged["backdrop_surface_nouns"] = tuple(str(x) for x in merged["backdrop_surface_nouns"])
         merged.update(overrides)
         preset_name = preset or (cfg_dict or {}).get("preset")
-        if preset_name == "bridge_cut":
+        if preset_name == "trust_region_cut":
+            obj = cls.trust_region_cut_default(**merged)
+        elif preset_name == "cut_bridge":
+            obj = cls.cut_bridge_default(**merged)
+        elif preset_name == "bridge_cut":
             obj = cls.bridge_cut_default(**merged)
         elif preset_name == "smooth_perspective":
             obj = cls.smooth_perspective_default(**merged)

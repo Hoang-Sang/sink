@@ -1061,6 +1061,140 @@ class TestUnifiedPipeline(unittest.TestCase):
             self.assertLessEqual(int(tel["max_active_kv_tokens"]), loc_sz * fs)
             self.assertEqual(int(tel["max_dormant_tokens"]), 0)
 
+    def test_trust_region_cut_v5_and_cut_bridge_end_to_end(self) -> None:
+        """Verify v5 cut_bridge (Arm A) and trust_region_cut (Arm B): exact sf-cut-100 core + Bridge-1 + Trust-Region Pull-Back."""
+        from entity_sink.region_guidance import (
+            apply_switch_trust_region_projection,
+            compute_cross_attn_preservation_mask,
+        )
+
+        # 0. Older presets v1..v4 strictly untouched; v5 presets restore exact 601d9cc sf-cut-100 core + Bridge-1
+        for old_cfg in (
+            EntitySinkConfig.looped_readiness_default(),
+            EntitySinkConfig.zero_lag_corridor_default(),
+            EntitySinkConfig.smooth_perspective_default(),
+            EntitySinkConfig.bridge_cut_default(),
+        ):
+            self.assertFalse(old_cfg.enable_switch_trust_region)
+
+        arm_a = EntitySinkConfig.cut_bridge_default()
+        arm_b = EntitySinkConfig.trust_region_cut_default()
+        for cfg in (arm_a, arm_b):
+            self.assertTrue(cfg.force_camera_cut_on_switch)
+            self.assertEqual(cfg.switch_bridge_frames, 1)
+            self.assertEqual(cfg.max_active_entities, 6)
+            self.assertEqual(cfg.min_candidate_role_priority, 0.0)
+            self.assertEqual(cfg.b_dorm, 1560)
+            self.assertFalse(cfg.active_only_no_dormant)
+            self.assertFalse(cfg.use_looped_readiness)
+            self.assertFalse(cfg.use_soft_contour_lse_gating)
+            self.assertFalse(cfg.auto_2d_reanchor)
+            self.assertFalse(cfg.enable_zero_lag_t750_reanchor)
+            self.assertFalse(cfg.filter_static_backdrop_entities)
+            self.assertNotIn("chamber", cfg.boilerplate_nouns)
+            self.assertNotIn("alleyway", cfg.boilerplate_nouns)
+        self.assertFalse(arm_a.enable_switch_trust_region)
+        self.assertTrue(arm_b.enable_switch_trust_region)
+        self.assertEqual(arm_b.switch_trust_region_steps, (0, 1))
+        self.assertTrue(EntitySinkConfig.from_dict({}, preset="trust_region_cut").enable_switch_trust_region)
+        self.assertFalse(EntitySinkConfig.from_dict({}, preset="cut_bridge").enable_switch_trust_region)
+
+        # 1. Cross-attention Bayesian preservation mask separates existing vs new vs hard scene cut (0 magic params)
+        gh, gw = 6, 8
+        ca = torch.zeros(2, gh, gw, 2)
+        ca[:, 1:4, 1:3, 0] = 5.0  # Existing entity on left (token 0: w_shared = 1.0)
+        ca[:, 1:4, 5:7, 1] = 5.0  # New object on right (token 1: w_shared = 0.0)
+        w_keep = compute_cross_attn_preservation_mask(
+            ca.reshape(2, gh * gw, 2), torch.tensor([1.0, 0.0]), gh, gw, gh, gw
+        )
+        self.assertEqual(tuple(w_keep.shape), (1, 2, 1, gh, gw))
+        self.assertGreater(float(w_keep[0, 0, 0, 2, 1].item()), 0.75)
+        self.assertLess(float(w_keep[0, 0, 0, 2, 6].item()), 0.25)
+        # Hard scene cut (all tokens novel -> w_shared = 0): W_keep == 0 everywhere automatically
+        w_cut = compute_cross_attn_preservation_mask(
+            ca.reshape(2, gh * gw, 2), torch.tensor([0.0, 0.0]), gh, gw, gh, gw
+        )
+        self.assertAlmostEqual(float(w_cut.max().item()), 0.0, places=5)
+
+        # 2. Trust-Region Proximal Projection: 0 motion freeze when <= r_j, exact pull-back on spikes, 0 pull on new region
+        prev_win = torch.zeros(1, 3, 4, 4, 4)
+        prev_win[:, 1] = 0.5  # ||x1 - x0||_2 across 4 channels = 1.0
+        prev_win[:, 2] = 1.0  # ||x2 - x1||_2 across 4 channels = 1.0 => delta_normal == 1.0 everywhere
+        ref_f = prev_win[:, 2:3]
+
+        # Normal smooth motion (||pred - ref|| = 0.8 <= 1.0 on frame 0, 1.8 <= 2.0 on frame 1) => exact zero change!
+        pred_smooth = ref_f.repeat(1, 2, 1, 1, 1).clone()
+        pred_smooth[:, 0] += 0.4  # norm = 0.8 <= 1.0
+        pred_smooth[:, 1] += 0.9  # norm = 1.8 <= 2.0
+        out_smooth, st_smooth = apply_switch_trust_region_projection(
+            pred_smooth, ref_f, prev_win, torch.ones(1, 2, 1, 4, 4)
+        )
+        self.assertAlmostEqual(float((out_smooth - pred_smooth).abs().max().item()), 0.0, places=6)
+        self.assertEqual(st_smooth["clamped_frac"], 0.0)
+
+        # Explosion spike (norm = 10.0 on both frames): left half protected (W=1), right half new object (W=0)
+        pred_spike = ref_f.repeat(1, 2, 1, 1, 1) + 5.0  # norm = sqrt(4 * 25) = 10.0
+        mask_split = torch.zeros(1, 2, 1, 4, 4)
+        mask_split[..., :2] = 1.0
+        out_spike, st_spike = apply_switch_trust_region_projection(pred_spike, ref_f, prev_win, mask_split)
+        # Protected pixels pulled back strictly to r_1 = 1.0 (frame 0) and r_2 = 2.0 (frame 1)!
+        prot_d0 = float((out_spike[0, 0, :, 0, 0] - ref_f[0, 0, :, 0, 0]).norm().item())
+        prot_d1 = float((out_spike[0, 1, :, 0, 0] - ref_f[0, 0, :, 0, 0]).norm().item())
+        free_d0 = float((out_spike[0, 0, :, 0, 3] - ref_f[0, 0, :, 0, 3]).norm().item())
+        self.assertAlmostEqual(prot_d0, 1.0, places=4)
+        self.assertAlmostEqual(prot_d1, 2.0, places=4)
+        # New-object pixels untouched (full 10.0 energy preserved)!
+        self.assertAlmostEqual(free_d0, 10.0, places=4)
+        self.assertGreater(st_spike["mean_alpha"], 0.3)
+
+        # 3. End-to-end Self-Forcing & LongLive tests for Arm A (cut_bridge) & Arm B (trust_region_cut)
+        fs = 16
+        for bb, sink_sz, loc_sz, rope_m, recache in [
+            ("selfforcing", 1, 6, "relativistic", False),
+            ("longlive", 1, 4, "native_absolute", True),
+        ]:
+            for mode_name, expect_tr in [("cut_bridge", 0), ("trust_region_cut", 2)]:
+                args = _make_args(backbone=bb, sink_size=sink_sz, local_attn_size=loc_sz, recache=recache)
+                gen = _TinyGeneratorWrapper(sink_size=sink_sz, local_attn_size=loc_sz, frame_seqlen=fs)
+                pipe = InteractiveCausalInferencePipeline(
+                    args, device=torch.device("cpu"), generator=gen, text_encoder=_TinyTextEncoder(), vae=_TinyVAE()
+                )
+                es_v5 = EntitySinkConfig.from_dict(
+                    {},
+                    preset=mode_name,
+                    c_max=loc_sz * fs,
+                    frame_seqlen=fs,
+                    grid_h=4,
+                    grid_w=4,
+                    sink_frames=sink_sz,
+                    local_attn_size=loc_sz,
+                    rope_max_frames=16,
+                    rope_mode=rope_m,
+                    b_ent=12,
+                    b_dorm=24,
+                    m_min=2,
+                    m_max=8,
+                    probe_layers=(0, 1),
+                )
+                torch.manual_seed(321)
+                vid, _ = pipe.inference_interactive(
+                    noise=torch.randn(1, 10, 4, 8, 8),
+                    text_prompts_list=[
+                        ["A young wizard in a stone chamber waves a wooden wand."],
+                        ["The young wizard in the stone chamber smiles as a green dragon flies in."],
+                    ],
+                    switch_frame_indices=[4],
+                    entity_cfg=es_v5,
+                    return_latents=True,
+                )
+                self.assertTrue(torch.isfinite(vid).all())
+                tel = pipe.last_telemetry
+                self.assertEqual(int(tel["bridge_cut_flushes"]), 1)
+                self.assertEqual(int(tel["switch_trust_region_calls"]), expect_tr)
+                self.assertEqual(int(tel["lse_split_attn_calls"]), 0)
+                self.assertEqual(int(tel["zero_lag_t750_reanchor_calls"]), 0)
+                self.assertLessEqual(int(tel["max_active_kv_tokens"]), loc_sz * fs)
+
     def test_block_schedule_validation(self) -> None:
         self.assertEqual(build_block_schedule(9, 3, independent_first_frame=False), [3, 3, 3])
         self.assertEqual(build_block_schedule(7, 3, independent_first_frame=True), [1, 3, 3])

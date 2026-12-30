@@ -18,6 +18,7 @@ from .looped_readiness import (
     looped_grn_propagate_batch,
     normalize_map_01,
 )
+from .region_guidance import compute_cross_attn_preservation_mask
 from .rope_ragged import (
     build_soft_contour_ent_log_bias,
     compute_spatial_box,
@@ -196,6 +197,9 @@ class EntityBank:
         self._switch_live_seed: Optional[torch.Tensor] = None        # [1560] fused with t=1000 new-prompt CA
         self._switch_w_new_cur: Optional[torch.Tensor] = None        # [L_cur] novelty weights at switch
         self._switch_rho: float = 0.0
+        self._switch_tr_w_shared_cur: Optional[torch.Tensor] = None  # [L_cur] shared-token cos similarity for Switch Trust-Region
+        self._switch_tr_blocks_remaining: int = 0
+        self._switch_tr_ca_maps: Dict[int, torch.Tensor] = {}
         self.last_switch_frame: int = -1
         self.readiness_blocks_remaining: int = 0
         self._cached_conflict_maps: Dict[int, torch.Tensor] = {}
@@ -232,6 +236,8 @@ class EntityBank:
             "zero_lag_t750_reanchor_calls": 0,
             "bridge_preserved_recaches": 0,
             "bridge_cut_flushes": 0,
+            "switch_trust_region_calls": 0,
+            "switch_trust_region_events": [],
             "multiview_cross_seg_captures": 0,
             "looped_readiness_switches": [],
             "segments": [],
@@ -462,6 +468,15 @@ class EntityBank:
             )
             if self.cfg.use_looped_readiness and prev_embeds_cpu is not None:
                 self._prepare_looped_switch_readiness(segment_idx, prev_embeds_cpu, embeds_cpu)
+            if self.cfg.enable_switch_trust_region and prev_embeds_cpu is not None:
+                _, _, _tr_w_new_cur, _ = compute_prompt_diff_weights(prev_embeds_cpu, embeds_cpu)
+                self._switch_tr_w_shared_cur = (1.0 - _tr_w_new_cur).clamp(0.0, 1.0)
+                self._switch_tr_blocks_remaining = 1
+                self._switch_tr_ca_maps.clear()
+            else:
+                self._switch_tr_w_shared_cur = None
+                self._switch_tr_blocks_remaining = 0
+                self._switch_tr_ca_maps.clear()
             if self.telemetry["segments"]:
                 seg_log = self.telemetry["segments"][-1]
                 seg_log["active_entities"] = [(eid, self.entities[eid].name, self.entities[eid].quota) for eid in self.active_ids]
@@ -474,6 +489,9 @@ class EntityBank:
             self.current_switch_mode = "continuous"
             self.last_switch_frame = -1
             self.readiness_blocks_remaining = 0
+            self._switch_tr_w_shared_cur = None
+            self._switch_tr_blocks_remaining = 0
+            self._switch_tr_ca_maps.clear()
             self._cached_conflict_maps.clear()
             self._cached_evict_masks.clear()
             self._cached_ent_log_bias = None
@@ -759,18 +777,25 @@ class EntityBank:
             )
 
     def should_tap_noise_cross_attn(self) -> bool:
-        """Return True at noise step `t = 1000` (`step_idx == 0`) on post-switch readiness blocks."""
-        return (
+        """Return True on switch high-noise steps needing live cross-attention (Looped Readiness or Switch Trust-Region)."""
+        if self.capture_clean_pass or self.in_recache_pass:
+            return False
+        tap_looped = (
             self.cfg.use_looped_readiness
             and self.readiness_blocks_remaining > 0
             and self.current_step_idx == 0
-            and (not self.capture_clean_pass)
-            and (not self.in_recache_pass)
             and self._switch_w_new_cur is not None
         )
+        tap_tr = (
+            self.cfg.enable_switch_trust_region
+            and self._switch_tr_blocks_remaining > 0
+            and self.current_step_idx in self.cfg.switch_trust_region_steps
+            and self._switch_tr_w_shared_cur is not None
+        )
+        return tap_looped or tap_tr
 
     def record_noise_level_cross_attn(self, block_idx: int, centered_attn: torch.Tensor) -> None:
-        """Tap live `t = 1000` cross-attention onto new-prompt tokens to locate new objects/actions at noise level."""
+        """Tap live switch cross-attention onto new-prompt tokens for Looped Readiness and/or Switch Trust-Region."""
         if not self.should_tap_noise_cross_attn():
             return
         fs = self.cfg.frame_seqlen
@@ -778,20 +803,71 @@ class EntityBank:
         n_f = ca0.shape[0] // fs
         if n_f * fs != ca0.shape[0]:
             return
-        self._noise_ca_maps[block_idx] = ca0.view(n_f, fs, -1).mean(dim=0)  # [1560, L_valid]
-        # Once mid-probe layer 14 arrives, fuse live noise-level placement into the readiness seed
-        mid_trigger = self.cfg.probe_layers[len(self.cfg.probe_layers) // 2] if self.cfg.probe_layers else block_idx
-        if block_idx == mid_trigger and self._noise_ca_maps and self._switch_w_new_cur is not None:
-            ca_mean = torch.stack(list(self._noise_ca_maps.values()), dim=0).mean(dim=0)
-            l_eff = min(ca_mean.shape[1], self._switch_w_new_cur.numel())
-            new_map = torch.matmul(F.relu(ca_mean[:, :l_eff]), self._switch_w_new_cur[:l_eff])
-            new_norm = normalize_map_01(new_map.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(-1)
-            base_seed = self._switch_pred_seed if self._switch_pred_seed is not None else torch.zeros_like(new_norm)
-            self._switch_live_seed = torch.maximum(base_seed, 0.90 * new_norm)
-            self._cached_conflict_maps.pop(0, None)
-            self._cached_conflict_maps.pop(1, None)
-            self._cached_evict_masks.pop(0, None)
-            self._cached_evict_masks.pop(1, None)
+        ca_f = ca0.view(n_f, fs, -1)  # [F, 1560, L_valid]
+
+        if (
+            self.cfg.enable_switch_trust_region
+            and self._switch_tr_blocks_remaining > 0
+            and self.current_step_idx in self.cfg.switch_trust_region_steps
+            and self._switch_tr_w_shared_cur is not None
+        ):
+            self._switch_tr_ca_maps[block_idx] = ca_f
+
+        if (
+            self.cfg.use_looped_readiness
+            and self.readiness_blocks_remaining > 0
+            and self.current_step_idx == 0
+            and self._switch_w_new_cur is not None
+        ):
+            self._noise_ca_maps[block_idx] = ca_f.mean(dim=0)  # [1560, L_valid]
+            # Once mid-probe layer 14 arrives, fuse live noise-level placement into the readiness seed
+            mid_trigger = self.cfg.probe_layers[len(self.cfg.probe_layers) // 2] if self.cfg.probe_layers else block_idx
+            if block_idx == mid_trigger and self._noise_ca_maps:
+                ca_mean = torch.stack(list(self._noise_ca_maps.values()), dim=0).mean(dim=0)
+                l_eff = min(ca_mean.shape[1], self._switch_w_new_cur.numel())
+                new_map = torch.matmul(F.relu(ca_mean[:, :l_eff]), self._switch_w_new_cur[:l_eff])
+                new_norm = normalize_map_01(new_map.view(1, 1, self.cfg.grid_h, self.cfg.grid_w)).view(-1)
+                base_seed = self._switch_pred_seed if self._switch_pred_seed is not None else torch.zeros_like(new_norm)
+                self._switch_live_seed = torch.maximum(base_seed, 0.90 * new_norm)
+                self._cached_conflict_maps.pop(0, None)
+                self._cached_conflict_maps.pop(1, None)
+                self._cached_evict_masks.pop(0, None)
+                self._cached_evict_masks.pop(1, None)
+
+    def should_apply_switch_trust_region(self) -> bool:
+        """Return True after a denoising forward pass on the post-switch block when Trust-Region pull-back is ready."""
+        return (
+            self.cfg.enable_switch_trust_region
+            and self._switch_tr_blocks_remaining > 0
+            and self.current_step_idx in self.cfg.switch_trust_region_steps
+            and self._switch_tr_w_shared_cur is not None
+            and bool(self._switch_tr_ca_maps)
+        )
+
+    def consume_switch_preservation_mask(
+        self,
+        num_frames: int,
+        target_h: int,
+        target_w: int,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        """Consume tapped cross-attention maps and return `[1, F, 1, target_h, target_w]` preservation weight W_keep."""
+        if not self._switch_tr_ca_maps or self._switch_tr_w_shared_cur is None:
+            self._switch_tr_ca_maps.clear()
+            return None
+        ca_stack = torch.stack(list(self._switch_tr_ca_maps.values()), dim=0).mean(dim=0)  # [F, fs, L_valid]
+        self._switch_tr_ca_maps.clear()
+        if int(ca_stack.shape[0]) != int(num_frames):
+            return None
+        mask = compute_cross_attn_preservation_mask(
+            ca_frames=ca_stack,
+            w_shared_cur=self._switch_tr_w_shared_cur,
+            grid_h=self.cfg.grid_h,
+            grid_w=self.cfg.grid_w,
+            target_h=target_h,
+            target_w=target_w,
+        )
+        return mask.to(device=device)
 
     def _prepare_looped_switch_readiness(
         self,
@@ -892,9 +968,10 @@ class EntityBank:
         return self._cached_evict_masks[step_i].to(device=device)
 
     def finish_block(self) -> None:
-        """Advance block-level Looped Spatial Readiness state after the clean `t = 0` commit pass."""
+        """Advance block-level Looped Spatial Readiness & Switch Trust-Region state after the clean `t = 0` commit pass."""
         self._noise_ca_maps.clear()
         self._reanchor_ca_maps.clear()
+        self._switch_tr_ca_maps.clear()
         self._cached_conflict_maps.clear()
         self._cached_evict_masks.clear()
         self._cached_ent_log_bias = None
@@ -903,6 +980,8 @@ class EntityBank:
             rec.live_target_box = None
         if self.readiness_blocks_remaining > 0:
             self.readiness_blocks_remaining -= 1
+        if self._switch_tr_blocks_remaining > 0:
+            self._switch_tr_blocks_remaining -= 1
 
     def finalize_block_probe(self, num_frames: int, block_start_frame: int = 0) -> None:
         """Evaluate probe layers across the block using fixed top-M_min frame score & adaptive foreground mask."""

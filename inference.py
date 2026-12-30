@@ -80,7 +80,7 @@ def _build_entity_config(config, arm: str) -> EntitySinkConfig | None:
         sink_frames=sink_size,
         empty_bank_control=(arm == "empty_bank"),
     )
-    if arm in ("looped_readiness", "zero_lag_corridor", "smooth_perspective", "bridge_cut"):
+    if arm in ("looped_readiness", "zero_lag_corridor", "smooth_perspective", "bridge_cut", "cut_bridge", "trust_region_cut"):
         preset = arm
     elif arm == "entity_sink":
         preset = raw_es.get("preset", "spatial")
@@ -95,7 +95,7 @@ def main() -> None:
     parser.add_argument(
         "--arm",
         type=str,
-        choices=("stock", "empty_bank", "entity_sink", "looped_readiness", "zero_lag_corridor", "smooth_perspective", "bridge_cut"),
+        choices=("stock", "empty_bank", "entity_sink", "looped_readiness", "zero_lag_corridor", "smooth_perspective", "bridge_cut", "cut_bridge", "trust_region_cut"),
         default=None,
         help="Override experimental arm from config (default: read from config.arm or 'looped_readiness')",
     )
